@@ -16,6 +16,7 @@ from sklearn.pipeline import Pipeline
 
 TEAM_DIR = Path(__file__).resolve().parent
 REPO_DIR = TEAM_DIR.parents[1]
+# CSV size limit enforced by scripts/score_pull_requests.py.
 MAX_SUBMISSION_BYTES = 250_000
 
 

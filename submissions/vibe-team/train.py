@@ -122,6 +122,7 @@ def run_training(config_path: Path) -> dict[str, object]:
     if settings["final_fit"] != "train+val":
         raise ValueError("Этот протокол ожидает финальное обучение train+val")
     bounds = settings["prediction_bounds"]
+    # 1.2 — верхний предел SOH в формате сабмита организаторов.
     if not (0 < bounds[0] < bounds[1] <= 1.2):
         raise ValueError("Некорректный заранее заданный диапазон прогноза")
     data_dir = (config_path.parent / settings["data_dir"]).resolve()
