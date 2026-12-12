@@ -28,7 +28,6 @@ API = "https://api.github.com"
 USER_AGENT = "battery-soh-bench-evaluator"
 LEADERBOARD_TITLE = "Лидерборд battery-soh-bench"
 LEADERBOARD_MARKER = "<!-- bsb-leaderboard -->"
-SCORE_MARKER = "<!-- bsb-score -->"
 SUBMISSION_PATTERN = re.compile(r"submissions/([a-z0-9][a-z0-9-]{0,49})/submission\.csv\Z")
 MAX_SUBMISSION_BYTES = 250_000
 SOURCE_REPOSITORY_PATTERN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
@@ -52,7 +51,35 @@ def _request(
     try:
         response = urllib.request.urlopen(request, timeout=30)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"GitHub API вернул HTTP {exc.code} для {method} {url}") from None
+        details = ""
+        if exc.code == 403:
+            # Выводим только служебные заголовки и известные причины отказа.
+            message = ""
+            try:
+                error = json.loads(exc.read(8192))
+                if isinstance(error, dict):
+                    message = str(error.get("message", ""))
+            except ValueError:
+                pass
+            for reason in (
+                "Resource not accessible by integration",
+                "secondary rate limit",
+                "API rate limit exceeded",
+                "conversation is locked",
+            ):
+                if reason.lower() in message.lower():
+                    details += f" [{reason}]"
+            for name in (
+                "X-Accepted-GitHub-Permissions",
+                "X-RateLimit-Remaining",
+                "Retry-After",
+                "X-GitHub-Request-Id",
+            ):
+                if exc.headers.get(name):
+                    details += f" [{name}: {exc.headers[name]}]"
+        raise RuntimeError(
+            f"GitHub API вернул HTTP {exc.code} для {method} {url}{details}"
+        ) from None
     with response:
         return response.read(), response.headers
 
@@ -164,6 +191,7 @@ def _pr_submission(
             "slug": slug,
             "url": pr_url,
             "status": f"ошибки валидации: {len(report.errors)}",
+            "errors": report.errors,
         }
     allowed_columns = [
         column
@@ -184,32 +212,20 @@ def _pr_submission(
     }
 
 
-def _score_text(result: dict[str, Any]) -> str:
-    if result["status"] != "ok":
-        return f"Сабмит не оценён: {result['status']}. Исправьте PR и отправьте обновление."
-    main = result["main"]
-    hard = result["hard"]
-    return (
-        f"**Основная номинация (NCA + NMC):** MAE {main['mae_pp']:.4f} п.п.; "
-        f"P95 {main['p95_abs_pp']:.4f} п.п. (n={main['n']}).\n\n"
-        f"**LFP:** MAE {hard['mae_pp']:.4f} п.п.; "
-        f"P95 {hard['p95_abs_pp']:.4f} п.п. (n={hard['n']})."
-    )
-
-
-def _upsert_comment(repo: str, issue_number: int, marker: str, body: str, *, token: str) -> None:
-    """Создать или обновить только комментарий, помеченный этим evaluator."""
+def _publish_leaderboard(repo: str, body: str, *, token: str) -> None:
+    """Обновить таблицу в комментарии бота к issue лидерборда."""
+    issue_number = _leaderboard_issue(repo, token=token)
     comments = _api_pages(f"/repos/{repo}/issues/{issue_number}/comments?per_page=100", token=token)
     existing = next(
         (
             item
             for item in comments
-            if marker in item.get("body", "")
+            if LEADERBOARD_MARKER in item.get("body", "")
             and item.get("user", {}).get("login") == "github-actions[bot]"
         ),
         None,
     )
-    payload = {"body": f"{marker}\n{body}"}
+    payload = {"body": f"{LEADERBOARD_MARKER}\n{body}"}
     if existing:
         _api_json(
             f"/repos/{repo}/issues/comments/{existing['id']}",
@@ -288,7 +304,7 @@ def _leaderboard_body(results: list[dict[str, Any]]) -> str:
 
 
 def main() -> int:
-    """Оценить все открытые PR целиком и обновить PR-комментарии и issue."""
+    """Оценить открытые PR и обновить сводку запуска и лидерборд."""
     repo = os.environ["GITHUB_REPOSITORY"]
     token = os.environ["GITHUB_TOKEN"]
     config = load_config()
@@ -316,35 +332,24 @@ def main() -> int:
         is not None
     ]
 
-    for result in results:
-        if "url" in result:
-            _upsert_comment(
-                repo,
-                result["pr"],
-                SCORE_MARKER,
-                _score_text(result),
-                token=token,
-            )
-    issue = _leaderboard_issue(repo, token=token)
-    _upsert_comment(
-        repo,
-        issue,
-        LEADERBOARD_MARKER,
-        _leaderboard_body(results),
-        token=token,
-    )
-
+    board = _leaderboard_body(results)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as stream:
-            stream.write(_leaderboard_body(results) + "\n")
+            stream.write(board + "\n")
+
+    _publish_leaderboard(repo, board, token=token)
     print(f"Оценено открытых PR: {len(results)}; лидерборд обновлён.")
 
     if os.environ.get("PR_ACTION") != "closed":
         current_pr = int(os.environ["PR_NUMBER"])
         current_result = next((item for item in results if item["pr"] == current_pr), None)
         if current_result is None or current_result["status"] != "ok":
-            print(f"Текущий PR не прошёл оценку: {current_result}", file=sys.stderr)
+            reason = current_result["status"] if current_result else "не найден submission.csv"
+            print(f"PR #{current_pr} не прошёл оценку: {reason}", file=sys.stderr)
+            if current_result:
+                for error in current_result.get("errors", ()):
+                    print(f"Ошибка CSV: {error!r}", file=sys.stderr)
             return 1
     return 0
 
