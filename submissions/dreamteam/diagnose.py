@@ -1,4 +1,4 @@
-# submissions/dreamteam/diagnose.py
+"""Диагностика распределения test-предсказаний по группам (LFP? / main?)."""
 import numpy as np
 import polars as pl
 

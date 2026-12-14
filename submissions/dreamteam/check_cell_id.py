@@ -1,3 +1,4 @@
+"""Посмотреть формат cell_id в train и val."""
 import polars as pl
 from bsb.config import load_config
 
