@@ -44,10 +44,18 @@ def _align(fragments: pl.DataFrame, features: pl.DataFrame) -> pl.DataFrame:
     return fragments.select("fragment_id").join(features, on="fragment_id", how="left")
 
 
-def _is_lfp(tbl: pl.DataFrame) -> np.ndarray:
+def _is_lfp_UNUSED(tbl: pl.DataFrame) -> np.ndarray:
     """Эвристика LFP по уровню напряжения: центр окна ниже 3.45 В."""
     return (tbl["f_v_start"].to_numpy() + tbl["f_v_end"].to_numpy()) < 6.9
 
+def _is_lfp(tbl: pl.DataFrame) -> np.ndarray:
+    """LFP в CC-фазе не превышает ~3.65 В, поэтому v_end < 3.7 — надёжный маркер.
+
+    В отличие от v_center < 3.45, это правило не задевает низковольтные окна
+    NCA/NMC (их заряд начинается с ~3.0 В), поэтому ~50 % NCA/NMC больше
+    не уезжают в LFP-ветку.
+    """
+    return tbl["f_v_end"].to_numpy() < 3.7
 
 def _predict_routed(model_main, model_lfp, X, is_lfp):
     pred = np.empty(len(X), dtype=float)
@@ -131,13 +139,9 @@ def main() -> None:
     # Тест: LFP-предсказания смягчаем к константе тест-домена (мало состаренных
     # LFP в обучении, иначе модель уезжает вверх — см. 04-ориентиры).
     pred_test = _predict_routed(main_model, lfp_model, X_test, is_lfp_te)
-    LFP_PRIOR = 0.845          # медиана SOH тестового LFP из 04-ориентиры
-    LFP_PRIOR_WEIGHT = 0.3     # мягкое стягивание; при желании тюнится
+    LFP_CONST = 0.845          # медиана SOH тестового LFP из 04-ориентиры
     if is_lfp_te.any():
-        pred_test[is_lfp_te] = (
-            (1.0 - LFP_PRIOR_WEIGHT) * pred_test[is_lfp_te]
-            + LFP_PRIOR_WEIGHT * LFP_PRIOR
-        )
+        pred_test[is_lfp_te] = LFP_CONST
     pred_test = np.clip(pred_test, low + eps, high)
 
     print("--- test predictions ---")

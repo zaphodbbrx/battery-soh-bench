@@ -1,4 +1,4 @@
-# team-dreamteam — SOH prediction from charging-curve windows
+# dreamteam — SOH prediction from charging-curve windows
 
 ## Идея
 
