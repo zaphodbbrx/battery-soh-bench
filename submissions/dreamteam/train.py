@@ -27,12 +27,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 import polars as pl
 from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import mean_absolute_error
 
 from bsb.config import load_config
 from bsb.features import window_features
 from features_norm import extra_features
-
 
 # --- Вспомогательные функции -------------------------------------------------
 
@@ -51,16 +51,52 @@ def _align(fragments: pl.DataFrame, features: pl.DataFrame) -> pl.DataFrame:
     """Гарантировать порядок строк, совпадающий с fragments."""
     return fragments.select("fragment_id").join(features, on="fragment_id", how="left")
 
+def parse_chemistry(cell_id: str) -> str:
+    cid = cell_id.lower()
+    if "lfp" in cid: return "LFP"
+    if "nmc" in cid: return "NMC"
+    if "nca" in cid: return "NCA"
+    if "lco" in cid or "oxford" in cid or "calce" in cid: return "LCO"
+    return "UNKNOWN"
 
-def _is_lfp(tbl: pl.DataFrame) -> np.ndarray:
-    """LFP в CC-фазе не превышает ~3.65 В, поэтому v_end < 3.7 — надёжный маркер.
 
-    В отличие от v_center < 3.45, это правило не задевает низковольтные окна
-    NCA/NMC (их заряд начинается с ~3.0 В), поэтому ~50 % NCA/NMC больше
-    не уезжают в LFP-ветку.
-    """
-    return tbl["f_v_end"].to_numpy() < 3.7
+#: Фичи для классификатора химии. НЕ путать с «shape-only для main-регрессора»
+#: (там был бы список без f_v_start/f_v_end). Здесь v_end информативен: LFP
+#: в CC-фазе всегда v_end < 3.65 В.
+CHEM_CLF_COLS = [
+    "f_v_start", "f_v_end", "f_v_width",
+    "f_dqdv_max", "f_dqdv_min", "f_dqdv_mean", "f_dqdv_std",
+]
 
+
+def _chem_cols(feat_cols: list[str]) -> list[str]:
+    """Полный список колонок для классификатора химии (g_* + CHEM_CLF_COLS)."""
+    g_cols = [c for c in feat_cols if c.startswith("g_")]
+    return g_cols + CHEM_CLF_COLS
+
+
+def _train_chem_classifier(
+    train_df: pl.DataFrame,
+    X_train_tbl: pl.DataFrame,
+    clf_cols: list[str],
+    seed: int,
+) -> HistGradientBoostingClassifier:
+    """Обучить классификатор химии на train (там есть cell_id и все 4 химии)."""
+    y_chem = train_df["cell_id"].map_elements(
+        parse_chemistry, return_dtype=pl.String
+    ).to_numpy()
+    clf = HistGradientBoostingClassifier(
+        max_iter=300, learning_rate=0.05, max_leaf_nodes=15,
+        l2_regularization=1.0, random_state=seed,
+    )
+    clf.fit(X_train_tbl.select(clf_cols).to_numpy(), y_chem)
+    return clf
+
+
+def _is_lfp(tbl: pl.DataFrame, clf, clf_cols: list[str]) -> np.ndarray:
+    """Маршрутизация LFP/не-LFP через классификатор химии."""
+    X = tbl.select(clf_cols).to_numpy()
+    return clf.predict(X) == "LFP"
 
 def _predict_routed(model_main, model_lfp, X, is_lfp):
     pred = np.empty(len(X), dtype=float)
@@ -92,6 +128,19 @@ def main() -> None:
     feat_cols = [c for c in X_train_tbl.columns if c.startswith(("f_", "g_"))]
     print(f"features: {len(feat_cols)} (f_* + g_*)")
 
+    # --- Классификатор химии ---
+    clf_cols = _chem_cols(feat_cols)
+    print(f"chem classifier features: {len(clf_cols)} (g_* + {len(CHEM_CLF_COLS)})")
+    clf = _train_chem_classifier(train_df, X_train_tbl, clf_cols, seed)
+
+    # Для контроля покажем, что предсказывает классификатор на train (по идее
+    # должно быть близко к 100 % — он же на этих данных обучался).
+    chem_pred_tr = clf.predict(X_train_tbl.select(clf_cols).to_numpy())
+    y_chem_tr = train_df["cell_id"].map_elements(
+        parse_chemistry, return_dtype=pl.String
+    ).to_numpy()
+    print(f"chem clf accuracy on train: {(chem_pred_tr == y_chem_tr).mean():.3f}")
+
     X_train = X_train_tbl.select(feat_cols).to_numpy()
     X_val = X_val_tbl.select(feat_cols).to_numpy()
     X_test = X_test_tbl.select(feat_cols).to_numpy()
@@ -99,13 +148,18 @@ def main() -> None:
     y_train = X_train_tbl["soh"].to_numpy()
     y_val = X_val_tbl["soh"].to_numpy()
 
-    is_lfp_tr = _is_lfp(X_train_tbl)
-    is_lfp_va = _is_lfp(X_val_tbl)
-    is_lfp_te = _is_lfp(X_test_tbl)
+    is_lfp_tr = _is_lfp(X_train_tbl, clf, clf_cols)
+    is_lfp_va = _is_lfp(X_val_tbl, clf, clf_cols)
+    is_lfp_te = _is_lfp(X_test_tbl, clf, clf_cols)
+
+    print(f"LFP routing: train={int(is_lfp_tr.sum())}, "
+          f"val={int(is_lfp_va.sum())}, test={int(is_lfp_te.sum())}")
 
     # Веса: усиливаем целевой диапазон напряжений (NCA/NMC) и состаренные ячейки
     v_center = (X_train_tbl["f_v_start"].to_numpy() + X_train_tbl["f_v_end"].to_numpy()) / 2
     w = np.ones(len(train_df))
+#    w[is_target_train] = 5.0      # NCA/NMC в 5x
+#    w[is_lco_train] = 1.0
     w *= np.where((v_center > 3.45) & (v_center < 3.9), 1.5, 1.0)
     w *= np.where(y_train < 0.9, 1.5, 1.0)
 
