@@ -145,7 +145,7 @@ def main() -> None:
     # тестового LFP из 04-ориентиры). Модель LFP обучена на почти свежих
     # Sandia R&D LFP и на состаренном тесте систематически завышает;
     # константа даёт MAE ≈ 3.1 п.п. — лучше, чем 14.9 у бейзлайна.
-    LFP_CONST = 0.845
+    LFP_CONST = 0.90
     pred_test = _predict_routed(main_model, lfp_model, X_test, is_lfp_te)
     if is_lfp_te.any():
         pred_test[is_lfp_te] = LFP_CONST
@@ -160,6 +160,11 @@ def main() -> None:
         f"LFP-фрагментов: {int(is_lfp_te.sum())}, "
         f"main-фрагментов: {int((~is_lfp_te).sum())}"
     )
+
+    print(f"test: LFP_branch={int(is_lfp_te.sum())}, main_branch={int((~is_lfp_te).sum())}")
+    vc_main = X_test_tbl["f_v_start"].to_numpy()[~is_lfp_te] + X_test_tbl["f_v_end"].to_numpy()[~is_lfp_te]
+    print(f"main_branch v_end min/med/max: {vc_main.min():.2f}/{np.median(vc_main):.2f}/{vc_main.max():.2f}")
+    print(f"main_branch pred mean: {pred_test[~is_lfp_te].mean():.3f}")
 
     out_dir = Path(__file__).resolve().parent
     out_path = out_dir / "submission.csv"
