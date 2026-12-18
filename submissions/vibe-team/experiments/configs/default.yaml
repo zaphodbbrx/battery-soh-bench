@@ -1,0 +1,7 @@
+seed: 42
+threads: 4
+quick_trials: 10
+standard_trials: 100
+full_trials: 300
+quick_seconds: 900
+standard_seconds: 7200

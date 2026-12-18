@@ -1,0 +1,15 @@
+numpy==2.4.6
+scipy==1.16.3
+scikit-learn==1.9.1
+polars==2.2.0
+pyarrow==26.0.1
+optuna==5.1.0
+catboost==1.2.10
+xgboost==3.2.0
+lightgbm==4.7.0
+joblib==1.6.0
+PyYAML==6.0.5
+threadpoolctl==3.7.0
+psutil==7.2.2
+matplotlib==3.10.0
+pytest==9.2.0
