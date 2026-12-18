@@ -186,3 +186,23 @@ def test_full_transfer_guard_and_objective():
     changed["chem/NCA"]["aged_cell_mae"] += 0.2
     assert not transfer_guard(changed, data)
     assert target_score(changed, data) > target_score(data, data)
+
+
+def test_p95_blend_preserves_age_and_guard():
+    from copy import deepcopy
+    from full_p95 import blend_values, feasible, tail_score
+
+    base = np.array([0.78, 0.99])
+    alternative = np.array([0.88, 0.89])
+    mixed = blend_values(base, alternative, 0.5, 0.0)
+    assert np.isclose(mixed[0], base[0]) and np.isclose(mixed[1], 0.94)
+    scores = {
+        f: {"cell_mae": 2.0, "aged_cell_mae": 3.0, "p95": 6.0}
+        for f in ("chem/NCA", "chem/NMC", "chem/LFP", "source/sandia", "grouped")
+    }
+    assert feasible(scores, scores)
+    new = deepcopy(scores)
+    new["grouped"]["p95"] = 5.0
+    assert tail_score(new) < tail_score(scores)
+    new["chem/NCA"]["aged_cell_mae"] += 0.01
+    assert not feasible(new, scores)
