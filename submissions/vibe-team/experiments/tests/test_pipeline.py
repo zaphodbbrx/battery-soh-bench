@@ -163,3 +163,26 @@ def test_extra_curve_features():
     b = extra_features_v2(frame)
     assert a.shape[0] == b.shape[0] == 40 and b.shape[1] > a.shape[1]
     assert np.isfinite(a).all() and np.isfinite(b).all()
+
+
+def test_full_transfer_guard_and_objective():
+    from copy import deepcopy
+    from full_targeted import target_score, transfer_guard
+
+    data = {
+        fold: {"cell_mae": 2.0, "aged_cell_mae": 3.0, "p95": 6.0}
+        for fold in (
+            "chem/NCA",
+            "chem/NMC",
+            "chem/LFP",
+            "source/sandia",
+            "cells/1",
+            "cells/2",
+            "cells/3",
+        )
+    }
+    assert transfer_guard(data, data)
+    changed = deepcopy(data)
+    changed["chem/NCA"]["aged_cell_mae"] += 0.2
+    assert not transfer_guard(changed, data)
+    assert target_score(changed, data) > target_score(data, data)
