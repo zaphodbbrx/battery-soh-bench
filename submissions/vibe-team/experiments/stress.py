@@ -1,11 +1,26 @@
 """Independent synthetic stress tests and physical pretraining transfer."""
 
-from run import *
+from __future__ import annotations
+
 from augmentation.curves import augment
 from augmentation.physical import physical
+from run import (
+    HERE,
+    ROOT,
+    dump,
+    extended_metrics,
+    feature_matrix,
+    groups,
+    joblib,
+    make_model,
+    pl,
+    predict_original,
+    splits,
+)
 
 
-def main():
+def main() -> None:
+    """Evaluate independent stress samples and pretraining transfer."""
     out = HERE / "reports/stress"
     out.mkdir(parents=True, exist_ok=True)
     train = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -33,7 +48,7 @@ def main():
         for n, p in bundle["params"].items():
             if "components" in p:
                 pred[n] = sum(
-                    w * pred[c] for c, w in zip(p["components"], p["weights"])
+                    w * pred[c] for c, w in zip(p["components"], p["weights"], strict=False)
                 )
         results[name] = {
             n: extended_metrics(yt, p, batch.parents)
@@ -65,9 +80,7 @@ def main():
                     "parent_cell_id",
                     "generator",
                     "soh",
-                ).write_parquet(
-                    out / f'{method}_{f.replace("/","_")}_provenance.parquet'
-                )
+                ).write_parquet(out / f"{method}_{f.replace('/', '_')}_provenance.parquet")
             rows.append(
                 dict(
                     method=method,

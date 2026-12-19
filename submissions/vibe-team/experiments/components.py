@@ -1,11 +1,33 @@
 """Original five blocks and leave-one-component-out metrics."""
 
-from run import *
+from __future__ import annotations
+
+from typing import Any
+
+from run import (
+    BOUNDS,
+    HERE,
+    ROOT,
+    TEAM,
+    extended_metrics,
+    feature_matrix,
+    fit_original,
+    groups,
+    json,
+    np,
+    pl,
+    splits,
+    threadpool_limits,
+)
 
 
-def components(bundle, x):
+def components(bundle: dict[str, Any], x: np.ndarray) -> dict[str, np.ndarray]:
+    """Return clipped predictions of the five original ensemble blocks."""
     extended = bundle["extended"]
-    clip = lambda p: np.clip(p, *BOUNDS)
+
+    def clip(p: np.ndarray) -> np.ndarray:
+        return np.clip(p, *BOUNDS)
+
     return {
         "v1": clip(bundle["v1"].predict(x[:, : bundle["shape_start"]])),
         "svr": np.mean([clip(m.predict(x)) for m in bundle["models"]], axis=0),
@@ -15,7 +37,8 @@ def components(bundle, x):
     }
 
 
-def main():
+def main() -> None:
+    """Evaluate each original ensemble component and ablations."""
     out = HERE / "reports/components"
     out.mkdir(parents=True, exist_ok=True)
     train = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -32,7 +55,10 @@ def main():
     rows = []
     records = []
 
-    def evaluate(f, bundle, a, b, c):
+    def evaluate(
+        f: str, bundle: dict[str, Any], a: np.ndarray, b: np.ndarray, c: np.ndarray
+    ) -> None:
+        """Evaluate the candidate on ordered train-only validation folds."""
         p = components(bundle, a)
         p["original"] = sum(weights[k] * p[k] for k in weights)
         for k, w in weights.items():
@@ -61,18 +87,13 @@ def main():
                 y[te],
                 cells[te],
             )
-        evaluate(
-            "official_val", fit_original(x, y, cells, domains, shape, sel), xv, yv, vc
-        )
+        evaluate("official_val", fit_original(x, y, cells, domains, shape, sel), xv, yv, vc)
     pl.DataFrame(rows).write_csv(out / "metrics.csv")
     pred = pl.concat(records)
     pred.write_parquet(out / "component_predictions.parquet")
     valpred = pred.filter(pl.col("fold") == "official_val")
     errors = np.stack(
-        [
-            valpred.filter(pl.col("model") == name)["prediction"].to_numpy() - yv
-            for name in weights
-        ]
+        [valpred.filter(pl.col("model") == name)["prediction"].to_numpy() - yv for name in weights]
     )
     corr = np.corrcoef(errors)
     pl.DataFrame(

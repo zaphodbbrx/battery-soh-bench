@@ -1,12 +1,37 @@
 """Nested group calibration of convex and OOD-gated blends with preset base learners."""
 
-from run import *
-from sklearn.neighbors import NearestNeighbors
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from run import (
+    BOUNDS,
+    HERE,
+    ROOT,
+    TEAM,
+    StandardScaler,
+    dump,
+    extended_metrics,
+    feature_matrix,
+    fit_original,
+    groups,
+    json,
+    make_model,
+    minimize,
+    np,
+    pl,
+    predict_original,
+    splits,
+    time,
+)
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import GroupKFold
+from sklearn.neighbors import NearestNeighbors
 
 
-def main():
+def main() -> None:
+    """Evaluate ensemble calibration in nested grouped folds."""
     out = HERE / "reports/nested_balanced"
     out.mkdir(parents=True, exist_ok=True)
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -16,7 +41,7 @@ def main():
     domains = np.char.add(np.char.add(source, "/"), chem)
     selection = json.loads((TEAM / "selected_model.json").read_text(encoding="utf8"))
 
-    def fit_predict(tr, te):
+    def fit_predict(tr: np.ndarray, te: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         bundle = fit_original(x[tr], y[tr], cells[tr], domains[tr], shape, selection)
         models = [
             make_model(
@@ -41,20 +66,18 @@ def main():
         distance = nn.kneighbors(b)[0].mean(axis=1) / np.sqrt(a.shape[1])
         return np.clip(np.column_stack(preds), *BOUNDS), distance
 
-    def calibrate(tr):
+    def calibrate(tr: np.ndarray) -> tuple[np.ndarray, float, np.ndarray, Any]:
         matrix = np.empty((len(tr), 4))
         distance = np.empty(len(tr))
-        for a, b in GroupKFold(3, shuffle=True, random_state=42).split(
-            x[tr], y[tr], cells[tr]
-        ):
+        for a, b in GroupKFold(3, shuffle=True, random_state=42).split(x[tr], y[tr], cells[tr]):
             assert not set(cells[tr[a]]) & set(cells[tr[b]])
             matrix[b], distance[b] = fit_predict(tr[a], tr[b])
 
-        def loss(pred):
+        def loss(pred: np.ndarray) -> float:
             m = extended_metrics(y[tr], pred, cells[tr])
             return m["cell_mae"] + 0.4 * m["aged_cell_mae"] + 0.15 * m["p95"]
 
-        def optimize(fn, n):
+        def optimize(fn: Callable[[np.ndarray], np.ndarray], n: int) -> np.ndarray:
             r = minimize(
                 lambda w: loss(fn(w)),
                 np.ones(n) / n,
@@ -69,12 +92,8 @@ def main():
         gated = []
         for tau in (0.2, 0.5, 1.0, 2.0, 5.0):
             gate = np.exp(-distance / tau)
-            gw = optimize(
-                lambda w: matrix[:, 0] + gate * (matrix @ w - matrix[:, 0]), 4
-            )
-            gated.append(
-                (loss(matrix[:, 0] + gate * (matrix @ gw - matrix[:, 0])), tau, gw)
-            )
+            gw = optimize(lambda w, gate=gate: matrix[:, 0] + gate * (matrix @ w - matrix[:, 0]), 4)
+            gated.append((loss(matrix[:, 0] + gate * (matrix @ gw - matrix[:, 0])), tau, gw))
         _, tau, gw = min(gated, key=lambda a: a[0])
         stack = Ridge(alpha=1).fit(matrix, y[tr])
         return w, tau, gw, stack
@@ -91,8 +110,7 @@ def main():
             "original": matrix[:, 0],
             "simple": matrix.mean(axis=1),
             "convex": matrix @ w,
-            "adaptive": matrix[:, 0]
-            + np.exp(-distance / tau) * (matrix @ gw - matrix[:, 0]),
+            "adaptive": matrix[:, 0] + np.exp(-distance / tau) * (matrix @ gw - matrix[:, 0]),
             "stacking": stack.predict(matrix),
         }
         for name, pred in blend.items():
@@ -116,7 +134,7 @@ def main():
                 )
             )
         dump(
-            out / f'{f.replace("/","_")}_weights.json',
+            out / f"{f.replace('/', '_')}_weights.json",
             {
                 "convex": w.tolist(),
                 "adaptive": gw.tolist(),

@@ -1,10 +1,35 @@
 """Learn correction to cross-fitted original SVR residuals; outer cells untouched."""
 
-from run import *
+from __future__ import annotations
+
+from typing import Any
+
+from run import (
+    BOUNDS,
+    HERE,
+    ROOT,
+    TEAM,
+    GroupKFold,
+    StandardScaler,
+    dump,
+    extended_metrics,
+    feature_matrix,
+    fit_original,
+    groups,
+    joblib,
+    json,
+    make_model,
+    np,
+    objective_score,
+    pl,
+    predict_original,
+    splits,
+)
 from sklearn.neighbors import NearestNeighbors
 
 
-def main():
+def main() -> None:
+    """Evaluate cross-fitted residual corrections to the original ensemble."""
     out = HERE / "reports/residual_original"
     out.mkdir(parents=True, exist_ok=True)
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -14,14 +39,12 @@ def main():
     domains = np.char.add(np.char.add(source, "/"), chem)
     selection = json.loads((TEAM / "selected_model.json").read_text(encoding="utf8"))
 
-    def fit_base(tr):
+    def fit_base(tr: np.ndarray) -> dict[str, Any]:
         return fit_original(x[tr], y[tr], cells[tr], domains[tr], shape, selection)
 
-    def learn(tr):
+    def learn(tr: np.ndarray) -> tuple[Any, dict[str, Any], Any, Any]:
         base_oof = np.empty(len(tr))
-        for a, b in GroupKFold(3, shuffle=True, random_state=42).split(
-            x[tr], y[tr], cells[tr]
-        ):
+        for a, b in GroupKFold(3, shuffle=True, random_state=42).split(x[tr], y[tr], cells[tr]):
             base_oof[b] = predict_original(fit_base(tr[a]), x[tr[b]])
         residual = y[tr] - base_oof
         features = np.column_stack([x[tr], base_oof])
@@ -47,7 +70,9 @@ def main():
         nn = NearestNeighbors(n_neighbors=5).fit(scaler.transform(x[tr]))
         return fit_base(tr), models, scaler, nn
 
-    def variants(bundle, xt):
+    def variants(
+        bundle: tuple[Any, dict[str, Any], Any, Any], xt: np.ndarray
+    ) -> dict[str, np.ndarray]:
         base, models, scaler, nn = bundle
         pred = predict_original(base, xt)
         d = nn.kneighbors(scaler.transform(xt))[0].mean(axis=1) / np.sqrt(xt.shape[1])
@@ -68,14 +93,11 @@ def main():
         p = variants(learn(tr), x[te])
         fs[name] = p
         for m, pred in p.items():
-            rows.append(
-                dict(fold=name, model=m, **extended_metrics(y[te], pred, cells[te]))
-            )
+            rows.append(dict(fold=name, model=m, **extended_metrics(y[te], pred, cells[te])))
         pl.DataFrame(rows).write_csv(out / "metrics.csv")
         print(name, flush=True)
     metric_map = {
-        m: {r["fold"]: r for r in rows if r["model"] == m}
-        for m in next(iter(fs.values()))
+        m: {r["fold"]: r for r in rows if r["model"] == m} for m in next(iter(fs.values()))
     }
     base = metric_map["original"]
     ranked = sorted(metric_map, key=lambda m: objective_score(metric_map[m]))

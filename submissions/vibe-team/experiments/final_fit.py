@@ -1,12 +1,35 @@
 """Refit a previously selected candidate on public train+val and validate test CSV."""
 
-from run import *
-from bsb.validate_submission import validate_submission
-from bsb.config import load_config
+from __future__ import annotations
+
 from components import components
+from run import (
+    BOUNDS,
+    HERE,
+    ROOT,
+    TEAM,
+    argparse,
+    dump,
+    feature_matrix,
+    fit_original,
+    groups,
+    joblib,
+    json,
+    make_model,
+    np,
+    pl,
+    predict_original,
+    save_submission,
+    threadpool_limits,
+    weights,
+)
+
+from bsb.config import load_config
+from bsb.validate_submission import validate_submission
 
 
-def main():
+def main() -> None:
+    """Refit a selected configuration on all public labeled data."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", default="quick")
     parser.add_argument(
@@ -23,28 +46,21 @@ def main():
     name = rank["model"][0]
     if args.candidate == "robust":
         robust = json.loads((root / "robust/metrics.json").read_text())
-        composition = dict(zip(robust["components"], robust["weights"]))
+        composition = dict(zip(robust["components"], robust["weights"], strict=False))
     elif args.candidate.startswith("component"):
         folder = (
-            "component_blend_strict"
-            if args.candidate == "component_strict"
-            else "component_blend"
+            "component_blend_strict" if args.candidate == "component_strict" else "component_blend"
         )
-        composition = json.loads((root / folder / "metrics.json").read_text())[
-            "weights"
-        ]
+        composition = json.loads((root / folder / "metrics.json").read_text())["weights"]
     elif name in params and "components" in params[name]:
-        composition = dict(zip(params[name]["components"], params[name]["weights"]))
+        composition = dict(zip(params[name]["components"], params[name]["weights"], strict=False))
     else:
         composition = {name: 1.0}
     composition = {n: w for n, w in composition.items() if w > 1e-8}
     total = sum(composition.values())
     composition = {n: w / total for n, w in composition.items()}
     frame = pl.concat(
-        [
-            pl.read_parquet(ROOT / "data/fragments" / f"{n}.parquet")
-            for n in ("train", "val")
-        ]
+        [pl.read_parquet(ROOT / "data/fragments" / f"{n}.parquet") for n in ("train", "val")]
     )
     x, shape = feature_matrix(frame)
     y = frame["soh"].to_numpy()
@@ -86,9 +102,7 @@ def main():
             pred += weight * np.clip(p, *BOUNDS)
     path = out / "submission.csv"
     save_submission(
-        pl.DataFrame(
-            {"fragment_id": test["fragment_id"], "soh_pred": np.clip(pred, *BOUNDS)}
-        ),
+        pl.DataFrame({"fragment_id": test["fragment_id"], "soh_pred": np.clip(pred, *BOUNDS)}),
         path,
     )
     config = load_config(ROOT / "configs/benchmark.yaml")

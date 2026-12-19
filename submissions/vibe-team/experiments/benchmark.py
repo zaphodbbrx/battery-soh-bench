@@ -1,10 +1,22 @@
 """CPU/GPU fit benchmark on training data only."""
 
-from run import *
+from __future__ import annotations
+
 import psutil
+from run import (
+    HERE,
+    ROOT,
+    dump,
+    feature_matrix,
+    make_model,
+    np,
+    pl,
+    time,
+)
 
 
-def main():
+def main() -> None:
+    """Benchmark CPU and GPU training on the public data."""
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
     x, _ = feature_matrix(frame)
     y = frame["soh"].to_numpy()

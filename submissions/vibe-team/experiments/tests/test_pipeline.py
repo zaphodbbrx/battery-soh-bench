@@ -1,3 +1,7 @@
+"""Test the SOH experiment pipeline and leakage safeguards."""
+
+from __future__ import annotations
+
 import sys
 from pathlib import Path
 
@@ -5,18 +9,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 import polars as pl
 from run import (
-    make_model,
-    extended_metrics,
-    HERE,
     ROOT,
-    weights,
+    extended_metrics,
     feature_matrix,
     groups,
+    make_model,
     splits,
+    weights,
 )
 
 
-def test_weights():
+def test_weights() -> None:
+    """Check weights."""
     y = np.array([0.7, 0.8, 0.9, 1.0])
     cells = np.array(["a", "a", "a", "b"])
     for method in ["none", "cell", "chemistry", "source", "soh", "density", "combined"]:
@@ -26,7 +30,8 @@ def test_weights():
     assert np.isclose(w[:3].sum(), w[3])
 
 
-def test_real_data_and_folds():
+def test_real_data_and_folds() -> None:
+    """Check real data and folds."""
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
     x, shape = feature_matrix(frame)
     assert x.shape == (frame.height, 67) and shape == 52 and np.isfinite(x).all()
@@ -35,16 +40,14 @@ def test_real_data_and_folds():
         assert not set(cells[tr]) & set(cells[te])
 
 
-def test_metric():
-    result = extended_metrics(
-        np.array([0.8, 0.9]), np.array([0.9, 0.9]), np.array(["a", "b"])
-    )
-    assert np.isclose(result["window_mae"], 5) and np.isclose(
-        result["aged_cell_mae"], 10
-    )
+def test_metric() -> None:
+    """Check metric."""
+    result = extended_metrics(np.array([0.8, 0.9]), np.array([0.9, 0.9]), np.array(["a", "b"]))
+    assert np.isclose(result["window_mae"], 5) and np.isclose(result["aged_cell_mae"], 10)
 
 
-def test_fit_save_load(tmp_path):
+def test_fit_save_load(tmp_path: Path) -> None:
+    """Check fit save load."""
     import joblib
 
     rng = np.random.default_rng(42)
@@ -60,7 +63,8 @@ def test_fit_save_load(tmp_path):
         assert np.allclose(model.predict(x), joblib.load(path).predict(x))
 
 
-def test_augmentation_provenance():
+def test_augmentation_provenance() -> None:
+    """Check augmentation provenance."""
     from augmentation.curves import augment
 
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -72,16 +76,17 @@ def test_augmentation_provenance():
     assert np.all(np.diff(q, axis=1) >= -1e-12)
     assert a.frame.equals(b.frame)
     assert not set(a.parents) & set(cells[te])
-    lookup = dict(zip(frame["fragment_id"], frame["soh"]))
+    lookup = dict(zip(frame["fragment_id"], frame["soh"], strict=False))
     assert all(
         lookup[parent] == target
-        for parent, target in zip(a.frame["parent_fragment_id"], a.frame["soh"])
+        for parent, target in zip(a.frame["parent_fragment_id"], a.frame["soh"], strict=False)
     )
     x, _ = feature_matrix(a.frame)
     assert np.isfinite(x).all()
 
 
-def test_physical_curve():
+def test_physical_curve() -> None:
+    """Check physical curve."""
     from augmentation.physical import physical
 
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -92,7 +97,8 @@ def test_physical_curve():
     assert np.isfinite(feature_matrix(b.frame)[0]).all()
 
 
-def test_resampling_and_interpolation():
+def test_resampling_and_interpolation() -> None:
+    """Check resampling and interpolation."""
     from augmentation.curves import interpolate
     from augmentation.resampling import resample
 
@@ -111,8 +117,10 @@ def test_resampling_and_interpolation():
     assert np.isfinite(feature_matrix(synthetic.frame)[0]).all()
 
 
-def test_submission(tmp_path):
+def test_submission(tmp_path: Path) -> None:
+    """Check submission."""
     from predict import save_submission
+
     from bsb.validate_submission import validate_submission
 
     frame = pl.read_parquet(ROOT / "data/fragments/test_unlabeled.parquet")
@@ -130,17 +138,19 @@ def test_submission(tmp_path):
     assert report.ok and report.n_rows == 2015
 
 
-def test_optuna_resume(tmp_path):
+def test_optuna_resume(tmp_path: Path) -> None:
+    """Check optuna resume."""
     import optuna
 
-    storage = f'sqlite:///{(tmp_path/"resume.db").as_posix()}'
+    storage = f"sqlite:///{(tmp_path / 'resume.db').as_posix()}"
     s = optuna.create_study(study_name="resume", storage=storage)
     s.optimize(lambda t: t.suggest_float("x", 0, 1), n_trials=2)
     t = optuna.create_study(study_name="resume", storage=storage, load_if_exists=True)
     assert len(t.trials) == 2 and t.best_value == s.best_value
 
 
-def test_early_stop():
+def test_early_stop() -> None:
+    """Check early stop."""
     from run import early_stop_fit
 
     rng = np.random.default_rng(42)
@@ -155,7 +165,8 @@ def test_early_stop():
         assert np.isfinite(model.predict(x)).all()
 
 
-def test_extra_curve_features():
+def test_extra_curve_features() -> None:
+    """Check extra curve features."""
     from experiments.features.curve_features import extra_features, extra_features_v2
 
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet").head(40)
@@ -165,8 +176,10 @@ def test_extra_curve_features():
     assert np.isfinite(a).all() and np.isfinite(b).all()
 
 
-def test_full_transfer_guard_and_objective():
+def test_full_transfer_guard_and_objective() -> None:
+    """Check full transfer guard and objective."""
     from copy import deepcopy
+
     from full_targeted import target_score, transfer_guard
 
     data = {
@@ -188,8 +201,10 @@ def test_full_transfer_guard_and_objective():
     assert target_score(changed, data) > target_score(data, data)
 
 
-def test_p95_blend_preserves_age_and_guard():
+def test_p95_blend_preserves_age_and_guard() -> None:
+    """Check p95 blend preserves age and guard."""
     from copy import deepcopy
+
     from full_p95 import blend_values, feasible, tail_score
 
     base = np.array([0.78, 0.99])

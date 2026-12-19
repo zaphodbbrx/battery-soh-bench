@@ -1,9 +1,17 @@
 """Paired cell-cluster bootstrap for MAE, P95, Cell MAE and Aged Cell MAE."""
 
-from run import *
+from __future__ import annotations
+
+from run import (
+    HERE,
+    json,
+    np,
+    pl,
+)
 
 
-def main():
+def main() -> None:
+    """Compare selected and STANDARD predictions using paired cell bootstrap."""
     root = HERE / "reports"
     out = root / "final"
     selected = json.loads((out / "selection.json").read_text())["selected_by_train_oof"]
@@ -31,25 +39,23 @@ def main():
         pred += w * p
     targets = {
         "selected": pred,
-        "standard_screen": pl.read_parquet(
-            root / "standard/official_predictions.parquet"
-        )["catboost+xgboost+original"].to_numpy(),
+        "standard_screen": pl.read_parquet(root / "standard/official_predictions.parquet")[
+            "catboost+xgboost+original"
+        ].to_numpy(),
     }
     unique = np.unique(cells)
     groups = [np.flatnonzero(cells == c) for c in unique]
     rng = np.random.default_rng(42)
     samples = rng.integers(0, len(unique), (2000, len(unique)))
 
-    def delta(error, idxs):
+    def delta(error: np.ndarray, idxs: np.ndarray) -> list[float]:
         indices = np.concatenate([groups[i] for i in idxs])
         d = error - error0
         aged = [groups[i][y[groups[i]] < 0.9] for i in idxs]
         aged = [x for x in aged if len(x)]
         return [
             float(d[indices].mean()),
-            float(
-                np.quantile(error[indices], 0.95) - np.quantile(error0[indices], 0.95)
-            ),
+            float(np.quantile(error[indices], 0.95) - np.quantile(error0[indices], 0.95)),
             float(np.mean([d[groups[i]].mean() for i in idxs])),
             float(np.mean([d[i].mean() for i in aged])) if aged else np.nan,
         ]

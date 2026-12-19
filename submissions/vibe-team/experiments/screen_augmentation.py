@@ -1,11 +1,26 @@
 """Limited-budget screening of balance, curve noise and physical synthesis."""
 
-from run import *
+from __future__ import annotations
+
 from augmentation.curves import augment
 from augmentation.physical import physical
+from run import (
+    HERE,
+    ROOT,
+    extended_metrics,
+    feature_matrix,
+    groups,
+    make_model,
+    np,
+    pl,
+    splits,
+    time,
+    weights,
+)
 
 
-def main():
+def main() -> None:
+    """Evaluate balance and curve augmentation in training-only folds."""
     out = HERE / "reports/augmentation"
     out.mkdir(parents=True, exist_ok=True)
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -24,8 +39,7 @@ def main():
         "reg_lambda": 3,
     }
     specs = [
-        (m, 0, 1.0)
-        for m in ["none", "cell", "chemistry", "source", "soh", "density", "combined"]
+        (m, 0, 1.0) for m in ["none", "cell", "chemistry", "source", "soh", "density", "combined"]
     ]
     specs += [("augment", n, 0.25) for n in (1000, 5000, 10000, 20000, 50000)]
     specs += [("augment", 5000, w) for w in (0.1, 0.5, 1.0)]
@@ -36,18 +50,14 @@ def main():
     ]
     path = out / "screen.csv"
     rows = pl.read_csv(path).to_dicts() if path.exists() else []
-    completed = {
-        (r["method"], r["count"], r["synthetic_weight"], r["fold"]) for r in rows
-    }
+    completed = {(r["method"], r["count"], r["synthetic_weight"], r["fold"]) for r in rows}
     for method, n, sw in specs:
         for f, tr, te in folds:
             if (method, n, sw, f) in completed:
                 continue
             start = time.perf_counter()
             xt, yt = x[tr], y[tr]
-            w = weights(
-                yt, cells[tr], chem[tr], source[tr], method if n == 0 else "none"
-            )
+            w = weights(yt, cells[tr], chem[tr], source[tr], method if n == 0 else "none")
             if n:
                 batches = []
                 targets = []
@@ -69,7 +79,7 @@ def main():
                         )
                     )
                 pl.concat(provenance).write_parquet(
-                    out / f'{method}_{n}_{sw}_{f.replace("/","_")}_provenance.parquet'
+                    out / f"{method}_{n}_{sw}_{f.replace('/', '_')}_provenance.parquet"
                 )
                 sx, sy = np.vstack(batches), np.concatenate(targets)
                 if method == "physical_only":

@@ -1,18 +1,34 @@
 """Postprocessing measured validation predictions and training OOF artifacts."""
 
-from run import *
+from __future__ import annotations
+
 import matplotlib
+from run import (
+    BOUNDS,
+    HERE,
+    ROOT,
+    StandardScaler,
+    argparse,
+    dump,
+    feature_matrix,
+    joblib,
+    np,
+    optuna,
+    pl,
+    predict_original,
+)
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import xgboost as xgb
+from catboost import Pool
 from features import _HYBRID_NAMES
 from sklearn.metrics import r2_score
 from sklearn.neighbors import NearestNeighbors
-from catboost import Pool
-import xgboost as xgb
 
 
-def main():
+def main() -> None:
+    """Generate plots and diagnostics for the selected mode."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", default="quick")
     args = parser.parse_args()
@@ -33,7 +49,7 @@ def main():
     for name, p in bundle["params"].items():
         if "components" in p:
             preds[name] = sum(
-                w * preds[n] for n, w in zip(p["components"], p["weights"])
+                w * preds[n] for n, w in zip(p["components"], p["weights"], strict=False)
             )
     preds = {n: np.clip(v, *BOUNDS) for n, v in preds.items()}
     pl.DataFrame(
@@ -44,18 +60,14 @@ def main():
     unique = np.unique(cells)
     boot = [
         np.concatenate(
-            [
-                np.flatnonzero(cells == c)
-                for c in rng.choice(unique, len(unique), replace=True)
-            ]
+            [np.flatnonzero(cells == c) for c in rng.choice(unique, len(unique), replace=True)]
         )
         for i in range(2000)
     ]
     for name, pred in preds.items():
         delta = np.array(
             [
-                100
-                * (abs(y[i] - pred[i]).mean() - abs(y[i] - preds["original"][i]).mean())
+                100 * (abs(y[i] - pred[i]).mean() - abs(y[i] - preds["original"][i]).mean())
                 for i in boot
             ]
         )
@@ -73,9 +85,9 @@ def main():
     error = {n: (v - y) * 100 for n, v in preds.items()}
     names = list(preds)
     corr = np.corrcoef(list(error.values()))
-    pl.DataFrame(
-        {"model": names, **{n: corr[:, i] for i, n in enumerate(names)}}
-    ).write_csv(out / "error_correlations.csv")
+    pl.DataFrame({"model": names, **{n: corr[:, i] for i, n in enumerate(names)}}).write_csv(
+        out / "error_correlations.csv"
+    )
     fig, ax = plt.subplots(figsize=(8, 7))
     im = ax.imshow(corr, vmin=-1, vmax=1, cmap="coolwarm")
     ax.set_xticks(range(len(names)), names, rotation=70, ha="right")
@@ -97,12 +109,8 @@ def main():
     fig.savefig(out / "predicted_residuals.png", dpi=150)
     plt.close(fig)
     oof = pl.read_parquet(out / "oof_predictions.parquet")
-    calibration = oof.filter(
-        (pl.col("model") == best) & pl.col("fold").str.starts_with("cells/")
-    )
-    residual = np.abs(
-        calibration["actual"].to_numpy() - calibration["prediction"].to_numpy()
-    )
+    calibration = oof.filter((pl.col("model") == best) & pl.col("fold").str.starts_with("cells/"))
+    residual = np.abs(calibration["actual"].to_numpy() - calibration["prediction"].to_numpy())
     if len(residual):
         radius = float(
             np.quantile(
@@ -116,20 +124,19 @@ def main():
         scaler = StandardScaler().fit(xt)
         nn = NearestNeighbors(n_neighbors=5).fit(scaler.transform(xt))
         dist = nn.kneighbors(scaler.transform(x))[0].mean(axis=1)
-        spread = np.std(
-            np.vstack([preds[n] for n in ["original", "catboost", "xgboost"]]), axis=0
-        )
+        spread = np.std(np.vstack([preds[n] for n in ["original", "catboost", "xgboost"]]), axis=0)
         dump(
             out / "uncertainty.json",
             {
                 "model": best,
-                "calibration": "training grouped OOF; hyperparameters selected on these folds, empirical coverage only",
+                "calibration": (
+                    "training grouped OOF; hyperparameters selected on these folds, "
+                    "empirical coverage only"
+                ),
                 "radius_pp": radius * 100,
                 "coverage": float(np.mean((lo <= y) & (y <= hi))),
                 "width_pp": float(100 * np.mean(hi - lo)),
-                "ood_error_rank_correlation": float(
-                    np.corrcoef(dist, abs(error[best]))[0, 1]
-                ),
+                "ood_error_rank_correlation": float(np.corrcoef(dist, abs(error[best]))[0, 1]),
                 "ensemble_spread_error_correlation": float(
                     np.corrcoef(spread, abs(error[best]))[0, 1]
                 ),
@@ -141,9 +148,7 @@ def main():
         if n == "catboost":
             shap = m.get_feature_importance(Pool(x[:200]), type="ShapValues")[:, :-1]
         else:
-            shap = m.get_booster().predict(xgb.DMatrix(x[:200]), pred_contribs=True)[
-                :, :-1
-            ]
+            shap = m.get_booster().predict(xgb.DMatrix(x[:200]), pred_contribs=True)[:, :-1]
         imp = np.abs(shap).mean(axis=0)
         pl.DataFrame(
             {
@@ -161,18 +166,14 @@ def main():
         plt.close(fig)
         study = optuna.load_study(
             study_name=f"{args.mode.upper()}_{n}",
-            storage=f'sqlite:///{(out/"optuna.db").as_posix()}',
+            storage=f"sqlite:///{(out / 'optuna.db').as_posix()}",
         )
-        trials = [
-            t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE
-        ]
+        trials = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
         if trials:
             vals = [t.value for t in trials]
             fig, ax = plt.subplots()
             ax.scatter([t.number for t in trials], vals, label="trial")
-            ax.plot(
-                [t.number for t in trials], np.minimum.accumulate(vals), label="best"
-            )
+            ax.plot([t.number for t in trials], np.minimum.accumulate(vals), label="best")
             ax.legend()
             ax.set(xlabel="Trial", ylabel="Screening score")
             fig.tight_layout()

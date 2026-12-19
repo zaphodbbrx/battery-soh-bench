@@ -1,10 +1,24 @@
 """Convert independent PyBaMM traces to benchmark windows for research-only transfer."""
 
-from run import *
+from __future__ import annotations
+
+from run import (
+    HERE,
+    ROOT,
+    extended_metrics,
+    feature_matrix,
+    groups,
+    json,
+    make_model,
+    np,
+    pl,
+    splits,
+)
 from scipy.interpolate import PchipInterpolator
 
 
-def main():
+def main() -> None:
+    """Evaluate research-only transfer from simulated charge curves."""
     out = HERE / "reports/pybamm"
     meta = json.loads((out / "simulations.json").read_text())
     rng = np.random.default_rng(42)
@@ -29,9 +43,7 @@ def main():
         cfit = PchipInterpolator(v, current)
         for start in rng.uniform(v.min(), v.max() - 0.2, 80):
             grid = np.linspace(start, start + 0.2, 128)
-            qn = (qfit(grid) - qfit(grid)[0]) / nominal[
-                (a["parameter_set"], a["model"])
-            ]
+            qn = (qfit(grid) - qfit(grid)[0]) / nominal[(a["parameter_set"], a["model"])]
             rows.append(
                 dict(
                     fragment_id=f"{label}-{len(rows)}",
@@ -51,7 +63,7 @@ def main():
     sy = synth["soh"].to_numpy()
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
     x, _ = feature_matrix(frame)
-    cells, _, chem = groups(frame)
+    cells, _, _chem = groups(frame)
     y = frame["soh"].to_numpy()
     sc = synth["chemistry"].to_numpy()
     results = []

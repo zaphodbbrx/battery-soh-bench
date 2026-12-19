@@ -1,13 +1,17 @@
 """Numerically stable local shape descriptors on recorded voltage grids."""
 
+from __future__ import annotations
+
 import numpy as np
-from scipy.signal import savgol_filter
+import polars as pl
+from numpy.polynomial.legendre import legvander
 from scipy.integrate import trapezoid
 from scipy.interpolate import PchipInterpolator
-from numpy.polynomial.legendre import legvander
+from scipy.signal import savgol_filter
 
 
-def extra_features(frame):
+def extra_features(frame: pl.DataFrame) -> np.ndarray:
+    """Extract local charge-curve shape descriptors."""
     q = np.asarray(frame["q_norm"].to_list(), dtype=float)
     t = np.linspace(0, 1, q.shape[1])
     span = np.maximum(q[:, -1] - q[:, 0], 1e-8)
@@ -37,8 +41,8 @@ def extra_features(frame):
     return result
 
 
-def extra_features_v2(frame):
-    """Extended descriptors using dimensionless voltage and normalized charge."""
+def extra_features_v2(frame: pl.DataFrame) -> np.ndarray:
+    """Extract descriptors using dimensionless voltage and normalized charge."""
     from scipy.interpolate import BSpline
 
     q = np.asarray(frame["q_norm"].to_list(), dtype=float)
@@ -54,9 +58,7 @@ def extra_features_v2(frame):
     centered = first - first.mean(axis=1, keepdims=True)
     scale = np.maximum(first.std(axis=1, keepdims=True), 1e-8)
     standardized = centered / scale
-    moments = np.column_stack(
-        [np.mean(standardized**3, axis=1), np.mean(standardized**4, axis=1)]
-    )
+    moments = np.column_stack([np.mean(standardized**3, axis=1), np.mean(standardized**4, axis=1)])
     old = extra_features(frame)
     old[:, 6] = trapezoid(abs(curvature), t, axis=1)
     old[:, 7] = trapezoid(first**2, t, axis=1)

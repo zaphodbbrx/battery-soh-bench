@@ -1,18 +1,21 @@
 """External-parameter exploratory PyBaMM simulations. No competition training data."""
 
+from __future__ import annotations
+
 import os
 
 os.environ["PYBAMM_DISABLE_TELEMETRY"] = "true"
 os.environ.setdefault("OMP_NUM_THREADS", "2")
-import csv
 import json
-from pathlib import Path
 import time
+from pathlib import Path
+
 import numpy as np
 import pybamm
 
 
-def main():
+def main() -> None:
+    """Run exploratory electrochemical simulations."""
     out = Path(__file__).resolve().parents[1] / "reports/pybamm"
     out.mkdir(parents=True, exist_ok=True)
     results = []
@@ -55,9 +58,7 @@ def main():
                         period="30 seconds",
                     )
                     model = getattr(pybamm.lithium_ion, model_name)()
-                    sim = pybamm.Simulation(
-                        model, parameter_values=p, experiment=experiment
-                    )
+                    sim = pybamm.Simulation(model, parameter_values=p, experiment=experiment)
                     solution = sim.solve(calc_esoh=False)
                     discharge, _, charge = solution.cycles[0].steps
                     cap = abs(

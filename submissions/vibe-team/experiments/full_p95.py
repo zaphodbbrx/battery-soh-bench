@@ -1,33 +1,33 @@
 """Constrained P95 continuation from the saved FULL model and train OOF predictions."""
 
+from __future__ import annotations
+
 import argparse
 import os
-import time
 import shutil
-from pathlib import Path
+import time
+from typing import Any
 
 import psutil
 from catboost import CatBoostError
-from xgboost.core import XGBoostError
-from scipy.optimize import minimize_scalar
 from full_targeted import (
-    Research,
-    load_json,
-    suggest,
-    target_score,
     HERE,
     ROOT,
-    np,
-    pl,
-    optuna,
-    joblib,
+    Research,
     dump,
-    threadpool_limits,
     extended_metrics,
-    save_submission,
-    validate_submission,
+    joblib,
     load_config,
+    load_json,
+    np,
+    optuna,
+    pl,
+    save_submission,
+    suggest,
+    threadpool_limits,
+    validate_submission,
 )
+from xgboost.core import XGBoostError
 
 PROTECTED = [
     ("chem/NCA", "cell_mae"),
@@ -39,7 +39,9 @@ PROTECTED = [
 ]
 
 
-def protection(scores, baseline):
+def protection(
+    scores: dict[str, dict[str, Any]], baseline: dict[str, dict[str, Any]]
+) -> dict[str, float]:
     """Positive deviations mean a regression from FULL."""
     result = {f"{f}/{m}": scores[f][m] - baseline[f][m] for f, m in PROTECTED}
     result["grouped/aged_cell_mae"] = (
@@ -48,11 +50,13 @@ def protection(scores, baseline):
     return result
 
 
-def feasible(scores, baseline):
+def feasible(scores: dict[str, dict[str, Any]], baseline: dict[str, dict[str, Any]]) -> bool:
+    """Check all protected metrics against their baseline."""
     return max(protection(scores, baseline).values()) <= 1e-6
 
 
-def tail_score(scores):
+def tail_score(scores: dict[str, dict[str, Any]]) -> float:
+    """Compute the weighted tail-error criterion."""
     return float(
         0.50 * scores["grouped"]["p95"]
         + 0.18 * scores["chem/NCA"]["p95"]
@@ -62,14 +66,13 @@ def tail_score(scores):
     )
 
 
-def full_score(research, predictions):
+def full_score(research: Research, predictions: dict[str, np.ndarray]) -> dict[str, dict[str, Any]]:
+    """Calculate per-fold and pooled group metrics for predictions."""
     scores = {
         name: extended_metrics(research.y[te], predictions[name], research.cells[te])
         for name, _, te in research.folds
     }
-    grouped = [
-        (name, te) for name, _, te in research.folds if name.startswith("cells/")
-    ]
+    grouped = [(name, te) for name, _, te in research.folds if name.startswith("cells/")]
     all_rows = np.concatenate([te for _, te in grouped])
     all_predictions = np.concatenate([predictions[name] for name, _ in grouped])
     assert len(np.unique(all_rows)) == len(research.y)
@@ -79,22 +82,29 @@ def full_score(research, predictions):
     return scores
 
 
-def blend_values(base, alternative, weight, aged_ratio=1.0):
+def blend_values(
+    base: np.ndarray, alternative: np.ndarray, weight: float, aged_ratio: float = 1.0
+) -> np.ndarray:
     # Age is estimated only from the FULL prediction, available at inference.
+    """Blend two forecasts using an age-dependent weight."""
     age = np.clip((0.96 - base) / 0.12, 0.0, 1.0)
     alpha = np.clip(weight * (1.0 + (aged_ratio - 1.0) * age), 0.0, 1.0)
     return base + alpha * (alternative - base)
 
 
-def blend(a, b, weight, aged_ratio=1.0):
+def blend(
+    a: dict[str, np.ndarray], b: dict[str, np.ndarray], weight: float, aged_ratio: float = 1.0
+) -> dict[str, np.ndarray]:
+    """Apply the forecast blending rule to each validation fold."""
     return {name: blend_values(a[name], b[name], weight, aged_ratio) for name in a}
 
 
-def bootstrap(y, cells, old, new):
+def bootstrap(y: np.ndarray, cells: np.ndarray, old: np.ndarray, new: np.ndarray) -> pl.DataFrame:
+    """Estimate paired metric differences by resampling whole cells."""
     groups = [np.flatnonzero(cells == c) for c in np.unique(cells)]
     rng = np.random.default_rng(42)
 
-    def delta(indices):
+    def delta(indices: np.ndarray) -> list[float]:
         rows = np.concatenate([groups[i] for i in indices])
         aged = [groups[i][y[groups[i]] < 0.9] for i in indices]
         aged = [i for i in aged if len(i)]
@@ -108,9 +118,7 @@ def bootstrap(y, cells, old, new):
         ]
 
     point = delta(np.arange(len(groups)))
-    values = np.array(
-        [delta(rng.integers(len(groups), size=len(groups))) for _ in range(2000)]
-    )
+    values = np.array([delta(rng.integers(len(groups), size=len(groups))) for _ in range(2000)])
     low, high = np.nanquantile(values, [0.025, 0.975], axis=0)
     return pl.DataFrame(
         {
@@ -122,7 +130,8 @@ def bootstrap(y, cells, old, new):
     )
 
 
-def main():
+def main() -> None:
+    """Run the resumable constrained P95 optimization."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--trials", type=int, default=1500)
@@ -168,9 +177,7 @@ def main():
             research = Research(out, min(4, args.threads))
             cfg_full = load_json(root / "best_params.json")["config"]
             if cfg_full is None:
-                raise ValueError(
-                    "The preceding FULL result has no residual configuration"
-                )
+                raise ValueError("The preceding FULL result has no residual configuration")
             original = pl.read_parquet(root / "oof_predictions.parquet")
             base = {}
             for name, _, te in research.folds:
@@ -189,28 +196,22 @@ def main():
             )
             study = optuna.create_study(
                 study_name="FULL_p95_constrained",
-                storage=f'sqlite:///{(out/"optuna.db").as_posix()}',
+                storage=f"sqlite:///{(out / 'optuna.db').as_posix()}",
                 direction="minimize",
                 load_if_exists=True,
                 sampler=optuna.samplers.TPESampler(
                     seed=103, n_startup_trials=20, multivariate=False
                 ),
             )
-            for t in study.get_trials(
-                deepcopy=False, states=(optuna.trial.TrialState.RUNNING,)
-            ):
-                study.tell(
-                    t.number, state=optuna.trial.TrialState.FAIL, skip_if_finished=True
-                )
+            for t in study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.RUNNING,)):
+                study.tell(t.number, state=optuna.trial.TrialState.FAIL, skip_if_finished=True)
             if not study.trials:
                 previous = optuna.load_study(
                     study_name="FULL_transfer_residual",
-                    storage=f'sqlite:///{(root/"optuna.db").as_posix()}',
+                    storage=f"sqlite:///{(root / 'optuna.db').as_posix()}",
                 )
                 completed = [
-                    t
-                    for t in previous.trials
-                    if t.state == optuna.trial.TrialState.COMPLETE
+                    t for t in previous.trials if t.state == optuna.trial.TrialState.COMPLETE
                 ]
                 # Reuse diverse leaders by transfer score and NCA/NMC/Sandia tail errors.
                 seeds = (
@@ -237,7 +238,7 @@ def main():
                     seen.add(t.number)
                     study.enqueue_trial(dict(t.params, mix=0.5, aged_ratio=1.0))
 
-            def objective(trial):
+            def objective(trial: optuna.Trial) -> float:
                 cfg = suggest(trial)
                 mix = trial.suggest_float("mix", 0.05, 1.0)
                 aged_ratio = trial.suggest_float("aged_ratio", 0.0, 1.5)
@@ -252,22 +253,15 @@ def main():
                 # An explicit penalty guides the search toward physically useful candidates.
                 return tail + 8 * sum(max(0, v) for v in violations.values())
 
-            def callback(study, trial):
+            def callback(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
                 finished = [t for t in study.trials if t.state.is_finished()]
-                complete = [
-                    t for t in finished if t.state == optuna.trial.TrialState.COMPLETE
-                ]
+                complete = [t for t in finished if t.state == optuna.trial.TrialState.COMPLETE]
                 safe = [
                     t
                     for t in complete
-                    if t.user_attrs.get("feasible")
-                    and t.user_attrs["tail_score"] < base_tail
+                    if t.user_attrs.get("feasible") and t.user_attrs["tail_score"] < base_tail
                 ]
-                best = (
-                    min(safe, key=lambda t: t.user_attrs["tail_score"])
-                    if safe
-                    else None
-                )
+                best = min(safe, key=lambda t: t.user_attrs["tail_score"]) if safe else None
                 dump(
                     status,
                     {
@@ -298,9 +292,7 @@ def main():
                 if time.monotonic() >= search_deadline:
                     study.stop()
 
-            remaining = max(
-                0, args.trials - sum(t.state.is_finished() for t in study.trials)
-            )
+            remaining = max(0, args.trials - sum(t.state.is_finished() for t in study.trials))
             if remaining and time.monotonic() < search_deadline:
                 study.optimize(
                     objective,
@@ -316,15 +308,12 @@ def main():
                         XGBoostError,
                     ),
                 )
-            complete = [
-                t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE
-            ]
+            complete = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
             safe = sorted(
                 [
                     t
                     for t in complete
-                    if t.user_attrs.get("feasible")
-                    and t.user_attrs["tail_score"] < base_tail
+                    if t.user_attrs.get("feasible") and t.user_attrs["tail_score"] < base_tail
                 ],
                 key=lambda t: t.user_attrs["tail_score"],
             )
@@ -349,13 +338,9 @@ def main():
             aged_ratio = 1.0
             if safe:
                 t = safe[0]
-                cfg = {
-                    k: v for k, v in t.params.items() if k not in ("mix", "aged_ratio")
-                }
+                cfg = {k: v for k, v in t.params.items() if k not in ("mix", "aged_ratio")}
                 _, pred = research.evaluate(cfg)
-                try_predictions = blend(
-                    base, pred, t.params["mix"], t.params["aged_ratio"]
-                )
+                try_predictions = blend(base, pred, t.params["mix"], t.params["aged_ratio"])
                 m = full_score(research, try_predictions)
                 if feasible(m, base_scores) and tail_score(m) < base_tail:
                     selected = cfg
@@ -420,9 +405,7 @@ def main():
                     aged_ratio,
                 )
                 save_submission(
-                    pl.DataFrame(
-                        {"fragment_id": test["fragment_id"], "soh_pred": pred}
-                    ),
+                    pl.DataFrame({"fragment_id": test["fragment_id"], "soh_pred": pred}),
                     out / "candidate_submission.csv",
                 )
                 assert validate_submission(
@@ -493,7 +476,11 @@ def main():
                 "# FULL P95 — продолжение",
                 "",
                 f"Полностью оценены {len(complete)} попыток; допустимых улучшений {len(safe)}.",
-                f'Целевой P95 score FULL {base_tail:.5f}; кандидат {selected_tail:.5f}. Выбран для итогового сабмита: {"кандидат" if promoted else "предыдущий FULL"}.',
+                (
+                    f"Целевой P95 score FULL {base_tail:.5f}; кандидат "
+                    f"{selected_tail:.5f}. Выбран для итогового сабмита: "
+                    f"{'кандидат' if promoted else 'предыдущий FULL'}."
+                ),
                 "",
                 "| Официальная метрика | FULL | Кандидат |",
                 "|---|---:|---:|",
@@ -505,12 +492,15 @@ def main():
                 "| Защищенная группа/метрика | Разница с FULL (п.п.) |",
                 "|---|---:|",
             ]
-            lines += [
-                f"| {key} | {val:.5f} |" for key, val in report["guard_deltas"].items()
-            ]
+            lines += [f"| {key} | {val:.5f} |" for key, val in report["guard_deltas"].items()]
             lines += [
                 "",
-                "Официальный val оценивался один раз после выбора по train OOF. Кандидат допускается к итоговому сабмиту только при снижении официальной P95 и сохранении Aged Cell MAE. Если условие не выполняется, итоговый CSV копируется из предыдущего FULL.",
+                (
+                    "Официальный val оценивался один раз после выбора по train OOF. "
+                    "Кандидат допускается к итоговому сабмиту только при снижении "
+                    "официальной P95 и сохранении Aged Cell MAE. Если условие не "
+                    "выполняется, итоговый CSV копируется из предыдущего FULL."
+                ),
             ]
             (out / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf8")
             dump(

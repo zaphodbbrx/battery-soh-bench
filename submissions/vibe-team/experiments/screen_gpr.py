@@ -1,12 +1,27 @@
 """Budgeted Gaussian-process regression on fold-local PCA coordinates."""
 
-from run import *
+from __future__ import annotations
+
+from run import (
+    HERE,
+    ROOT,
+    StandardScaler,
+    extended_metrics,
+    feature_matrix,
+    groups,
+    np,
+    pl,
+    splits,
+    threadpool_limits,
+    time,
+)
 from sklearn.decomposition import PCA
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import RBF, WhiteKernel, ConstantKernel
+from sklearn.gaussian_process.kernels import RBF, ConstantKernel, WhiteKernel
 
 
-def main():
+def main() -> None:
+    """Evaluate Gaussian process regression with a fixed kernel."""
     out = HERE / "reports/gpr"
     out.mkdir(parents=True, exist_ok=True)
     t = pl.read_parquet(ROOT / "data/fragments/train.parquet")

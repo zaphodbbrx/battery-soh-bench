@@ -1,13 +1,19 @@
 """Sequential, resumable train-only screening and official validation."""
 
-from pathlib import Path
-import sys
-import argparse
-import subprocess
-import json
-import time
-import os
+from __future__ import annotations
 
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+# Configure thread limits and module paths before importing numerical libraries.
+# ruff: noqa: E402
 os.environ.setdefault("OMP_NUM_THREADS", "4")
 os.environ.setdefault("POLARS_MAX_THREADS", "4")
 HERE = Path(__file__).resolve().parent
@@ -17,54 +23,90 @@ sys.path.insert(0, str(TEAM))
 sys.path.insert(0, str(ROOT / "src"))
 import joblib
 import numpy as np
-import polars as pl
 import optuna
+import polars as pl
 import yaml
-from catboost import CatBoostRegressor
-from xgboost import XGBRegressor
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import ElasticNet
-from sklearn.pipeline import make_pipeline
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit
-from sklearn.ensemble import (
-    ExtraTreesRegressor,
-    RandomForestRegressor,
-    HistGradientBoostingRegressor,
-)
-from scipy.optimize import minimize
-from threadpoolctl import threadpool_limits
-from features import feature_matrix
-from modeling import BOUNDS
-from validation import groups, splits, metrics
-from modeling import Settings, fit_svr, fit_v1
 from extended_ensemble import fit_extended
+from features import feature_matrix
+from modeling import BOUNDS, Settings, fit_svr, fit_v1
 from predict import save_submission
+from scipy.optimize import minimize
+from sklearn.model_selection import GroupKFold, GroupShuffleSplit
+from sklearn.preprocessing import StandardScaler
+from threadpoolctl import threadpool_limits
+from validation import groups, splits
+
+from experiments.models.boosting import early_stop_fit, make_model
 from experiments.models.weights import weights
-from experiments.models.boosting import make_model, early_stop_fit
-from experiments.validation.metrics import extended_metrics, objective_score
 from experiments.optimization.search_space import parameters
+from experiments.validation.metrics import extended_metrics, objective_score
+
+# Shared experiment API used by command-line runners.
+__all__ = [
+    "BOUNDS",
+    "HERE",
+    "ROOT",
+    "TEAM",
+    "GroupKFold",
+    "GroupShuffleSplit",
+    "Path",
+    "StandardScaler",
+    "argparse",
+    "dump",
+    "early_stop_fit",
+    "extended_metrics",
+    "feature_matrix",
+    "fit_original",
+    "groups",
+    "joblib",
+    "json",
+    "make_model",
+    "minimize",
+    "np",
+    "objective_score",
+    "optuna",
+    "pl",
+    "predict_original",
+    "save_submission",
+    "splits",
+    "sys",
+    "threadpool_limits",
+    "time",
+    "weights",
+]
 
 
-def dump(path, value):
+def dump(path: Path, value: Any) -> None:
+    """Write a JSON artifact atomically."""
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf8")
     temp.replace(path)
 
 
-def fit_original(x, y, cells, domains, shape, sel):
+def fit_original(
+    x: np.ndarray,
+    y: np.ndarray,
+    cells: np.ndarray,
+    domains: np.ndarray,
+    shape: int,
+    sel: dict[str, Any],
+) -> dict[str, Any]:
+    """Fit the original five-block ensemble using its selected configuration."""
     models = [fit_svr(x, y, cells, shape, Settings(**s)) for s in sel["settings"]]
     anchor = fit_v1(x[:, :shape], y)
     extended = fit_extended(x, y, cells, domains, shape, anchor, sel["extended"])
     return dict(models=models, v1=anchor, extended=extended, shape_start=shape)
 
 
-def predict_original(bundle, x):
+def predict_original(bundle: dict[str, Any], x: np.ndarray) -> np.ndarray:
+    """Return predictions from the original ensemble."""
     svr = np.mean([np.clip(m.predict(x), *BOUNDS) for m in bundle["models"]], axis=0)
     anchor = np.clip(bundle["v1"].predict(x[:, : bundle["shape_start"]]), *BOUNDS)
     return bundle["extended"].predict(x, svr, anchor)
 
 
-def main():
+def main() -> None:
+    """Run the requested experiment stage with an explicit compute budget."""
     stages = {
         "analysis": "analyze_data.py",
         "benchmark": "benchmark.py",
@@ -87,9 +129,7 @@ def main():
     }
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=["train", "suite", *stages], default="train")
-    parser.add_argument(
-        "--mode", choices=["QUICK", "STANDARD", "FULL"], default="QUICK"
-    )
+    parser.add_argument("--mode", choices=["QUICK", "STANDARD", "FULL"], default="QUICK")
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--trials", type=int)
     parser.add_argument("--smoke", action="store_true")
@@ -110,11 +150,7 @@ def main():
         status_dir = HERE / "reports" / args.mode.lower()
         status_dir.mkdir(parents=True, exist_ok=True)
         status_file = status_dir / "suite_status.json"
-        status = (
-            json.loads(status_file.read_text(encoding="utf8"))
-            if status_file.exists()
-            else {}
-        )
+        status = json.loads(status_file.read_text(encoding="utf8")) if status_file.exists() else {}
         tasks = [
             "train",
             "analysis",
@@ -171,9 +207,7 @@ def main():
             command.extend(["--mode", args.mode.lower()])
         subprocess.run(command, check=True, timeout=args.seconds)
         return
-    config = yaml.safe_load(
-        (HERE / "configs/default.yaml").read_text(encoding="utf-8-sig")
-    )
+    config = yaml.safe_load((HERE / "configs/default.yaml").read_text(encoding="utf-8-sig"))
     if args.mode == "FULL" and args.seconds is None:
         parser.error("FULL requires --seconds")
     threads = min(4, max(1, args.threads or config["threads"]))
@@ -197,12 +231,9 @@ def main():
     cells, source, chem = groups(train)
     domains = np.char.add(np.char.add(source, "/"), chem)
     vcells = np.array(val["cell_id"].to_list())
-    vsource = np.array([c.split("_", 1)[0].lower() for c in vcells])
+    _vsource = np.array([c.split("_", 1)[0].lower() for c in vcells])
     vchem = np.array(
-        [
-            c.split("_")[2].upper() if c.startswith("sandia_rd_") else "LCO"
-            for c in vcells
-        ]
+        [c.split("_")[2].upper() if c.startswith("sandia_rd_") else "LCO" for c in vcells]
     )
     assert x.shape[1] == 67 and not set(cells) & set(vcells)
     fold_list = list(splits(train, grouped=True))
@@ -211,7 +242,13 @@ def main():
     sel = json.loads((TEAM / "selected_model.json").read_text(encoding="utf8"))
     scores, predictions, all_models = {}, {}, {}
 
-    def run_model(name, factory, params=None, method="none", power=0.5):
+    def run_model(
+        name: str,
+        factory: Callable[[], Any] | None,
+        params: dict[str, Any] | None = None,
+        method: str = "none",
+        power: float = 0.5,
+    ) -> dict[str, np.ndarray]:
         path = out / f"{name}_folds.parquet"
         if path.exists() and name == "original":
             previous = pl.read_parquet(path)
@@ -238,9 +275,7 @@ def main():
                         elasticnet__sample_weight=w,
                     )
                 elif args.early_stop and name in ("catboost", "xgboost"):
-                    model = early_stop_fit(
-                        name, params, threads, x[tr], y[tr], cells[tr], w
-                    )
+                    model = early_stop_fit(name, params, threads, x[tr], y[tr], cells[tr], w)
                 else:
                     model.fit(x[tr], y[tr], sample_weight=w)
                 pred = model.predict(x[te])
@@ -258,10 +293,8 @@ def main():
         pl.concat(records).write_parquet(path)
         return result
 
-    def evaluate_folds(preds):
-        return {
-            f: extended_metrics(y[te], preds[f], cells[te]) for f, _, te in fold_list
-        }
+    def evaluate_folds(preds: dict[str, np.ndarray]) -> dict[str, dict[str, Any]]:
+        return {f: extended_metrics(y[te], preds[f], cells[te]) for f, _, te in fold_list}
 
     with threadpool_limits(limits=threads):
         predictions["original"] = run_model("original", None)
@@ -277,7 +310,7 @@ def main():
             if name in ("catboost", "xgboost"):
                 study = optuna.create_study(
                     study_name=f"{args.mode}_{name}",
-                    storage=f'sqlite:///{(out/"optuna.db").as_posix()}',
+                    storage=f"sqlite:///{(out / 'optuna.db').as_posix()}",
                     load_if_exists=True,
                     direction="minimize",
                     sampler=(
@@ -291,7 +324,7 @@ def main():
                     ),
                 )
 
-                def objective(trial):
+                def objective(trial: optuna.Trial, name: str = name) -> float:
                     p = parameters(trial, name, args.mode != "QUICK")
                     method = trial.suggest_categorical(
                         "balance",
@@ -308,40 +341,24 @@ def main():
                     power = trial.suggest_float("power", 0.25, 1.0)
                     values = {}
                     for i, (f, tr, te) in enumerate(fold_list):
-                        w = weights(
-                            y[tr], cells[tr], chem[tr], source[tr], method, power
-                        )
+                        w = weights(y[tr], cells[tr], chem[tr], source[tr], method, power)
                         if args.early_stop:
-                            model = early_stop_fit(
-                                name, p, threads, x[tr], y[tr], cells[tr], w
-                            )
+                            model = early_stop_fit(name, p, threads, x[tr], y[tr], cells[tr], w)
                         else:
                             model = make_model(name, p, threads)
                             model.fit(x[tr], y[tr], sample_weight=w)
-                        values[f] = extended_metrics(
-                            y[te], model.predict(x[te]), cells[te]
-                        )
+                        values[f] = extended_metrics(y[te], model.predict(x[te]), cells[te])
                         trial.report(objective_score(values), i)
                         if trial.should_prune():
                             raise optuna.TrialPruned()
                     trial.set_user_attr("model_params", p)
                     return objective_score(values)
 
-                total = (
-                    1
-                    if args.smoke
-                    else args.trials or config[args.mode.lower() + "_trials"]
-                )
-                seconds = args.seconds or config.get(
-                    args.mode.lower() + "_seconds", 900
-                )
-                remaining = max(
-                    0, total - len([t for t in study.trials if t.state.is_finished()])
-                )
+                total = 1 if args.smoke else args.trials or config[args.mode.lower() + "_trials"]
+                seconds = args.seconds or config.get(args.mode.lower() + "_seconds", 900)
+                remaining = max(0, total - len([t for t in study.trials if t.state.is_finished()]))
                 if remaining:
-                    study.optimize(
-                        objective, n_trials=remaining, timeout=seconds, n_jobs=1
-                    )
+                    study.optimize(objective, n_trials=remaining, timeout=seconds, n_jobs=1)
                 best = study.best_trial
                 p, method, power = (
                     best.user_attrs["model_params"],
@@ -352,15 +369,13 @@ def main():
                 p, method, power = {}, "none", 0.5
             params_by_model[name] = dict(params=p, balance=method, power=power)
             predictions[name] = run_model(
-                name, lambda: make_model(name, p, threads), p, method, power
+                name, lambda name=name, p=p: make_model(name, p, threads), p, method, power
             )
             scores[name] = evaluate_folds(predictions[name])
             model = make_model(name, p, threads)
             w = weights(y, cells, chem, source, method, power)
             if name == "elastic":
-                model.fit(
-                    x, y, standardscaler__sample_weight=w, elasticnet__sample_weight=w
-                )
+                model.fit(x, y, standardscaler__sample_weight=w, elasticnet__sample_weight=w)
             elif args.early_stop and name in ("catboost", "xgboost"):
                 model = early_stop_fit(name, p, threads, x, y, cells, w)
             else:
@@ -374,11 +389,11 @@ def main():
         for combo in [("catboost", "xgboost"), ("catboost", "xgboost", "original")]:
             name = "+".join(combo)
 
-            def loss(w):
+            def loss(w: np.ndarray, combo: tuple[str, ...] = combo) -> float:
                 return objective_score(
                     evaluate_folds(
                         {
-                            f: sum(a * predictions[n][f] for a, n in zip(w, combo))
+                            f: sum(a * predictions[n][f] for a, n in zip(w, combo, strict=False))
                             for f, _, _ in fold_list
                         }
                     )
@@ -394,11 +409,11 @@ def main():
             w = np.clip(result.x, 0, 1)
             w /= w.sum()
             predictions[name] = {
-                f: sum(a * predictions[n][f] for a, n in zip(w, combo))
+                f: sum(a * predictions[n][f] for a, n in zip(w, combo, strict=False))
                 for f, _, _ in fold_list
             }
             scores[name] = evaluate_folds(predictions[name])
-            val_preds[name] = sum(a * val_preds[n] for a, n in zip(w, combo))
+            val_preds[name] = sum(a * val_preds[n] for a, n in zip(w, combo, strict=False))
             params_by_model[name] = dict(components=list(combo), weights=w.tolist())
         rows = []
         for name, fs in scores.items():
@@ -406,9 +421,7 @@ def main():
             rows.append({"model": name, "screen_score": objective_score(fs), **vm})
             fs["official_val"] = vm
             fs["official_chemistry"] = {
-                c: extended_metrics(
-                    yv[vchem == c], val_preds[name][vchem == c], vcells[vchem == c]
-                )
+                c: extended_metrics(yv[vchem == c], val_preds[name][vchem == c], vcells[vchem == c])
                 for c in np.unique(vchem)
             }
         ranking = pl.DataFrame(rows).sort("screen_score")
@@ -446,18 +459,11 @@ def main():
         else:
             spec = params_by_model[best_name]
             pred = sum(
-                w
-                * (
-                    predict_original(bundle, xt)
-                    if n == "original"
-                    else all_models[n].predict(xt)
-                )
-                for n, w in zip(spec["components"], spec["weights"])
+                w * (predict_original(bundle, xt) if n == "original" else all_models[n].predict(xt))
+                for n, w in zip(spec["components"], spec["weights"], strict=False)
             )
         save_submission(
-            pl.DataFrame(
-                {"fragment_id": test["fragment_id"], "soh_pred": np.clip(pred, *BOUNDS)}
-            ),
+            pl.DataFrame({"fragment_id": test["fragment_id"], "soh_pred": np.clip(pred, *BOUNDS)}),
             out / "submission.csv",
         )
         print(ranking.write_csv(), flush=True)

@@ -1,11 +1,22 @@
 """Official evaluation breakdowns and summary plots."""
 
-from run import *
+from __future__ import annotations
+
+from run import (
+    HERE,
+    ROOT,
+    argparse,
+    extended_metrics,
+    np,
+    pl,
+)
+
 from bsb.eval import _metrics
 from experiments.visualization.plots import make_figures
 
 
-def main():
+def main() -> None:
+    """Compute group-level metrics and diagnostic figures."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", default="quick")
     args = parser.parse_args()
@@ -19,9 +30,7 @@ def main():
     c = np.array(p["cell_id"].to_list())
     y = p["actual"].to_numpy()
     source = np.array([i.split("_", 1)[0].lower() for i in c])
-    chem = np.array(
-        [i.split("_")[2].upper() if i.startswith("sandia_rd_") else "LCO" for i in c]
-    )
+    chem = np.array([i.split("_")[2].upper() if i.startswith("sandia_rd_") else "LCO" for i in c])
     bands = np.digitize(y, [0.6, 0.7, 0.8, 0.9, 1.0])
     groups = {"source": source, "chemistry": chem, "cell": c, "soh_band": bands}
     models = [
@@ -60,15 +69,9 @@ def main():
     pl.DataFrame(rows).write_csv(out / "group_metrics.csv")
     pl.DataFrame(official).write_csv(out / "official_function_check.csv")
     best = pl.read_csv(out / "leaderboard.csv")["model"][0]
-    p.with_columns(
-        (pl.col(best) - pl.col("actual")).abs().alias("absolute_error")
-    ).select("fragment_id", "cell_id", "actual", best, "absolute_error").sort(
-        "absolute_error", descending=True
-    ).head(
-        30
-    ).write_csv(
-        out / "outliers.csv"
-    )
+    p.with_columns((pl.col(best) - pl.col("actual")).abs().alias("absolute_error")).select(
+        "fragment_id", "cell_id", "actual", best, "absolute_error"
+    ).sort("absolute_error", descending=True).head(30).write_csv(out / "outliers.csv")
     make_figures(HERE / "reports", args.mode)
 
 

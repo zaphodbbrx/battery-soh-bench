@@ -1,12 +1,26 @@
 """Warm CPU/GPU comparison with sampled global device memory usage."""
 
-from run import *
-import psutil
+from __future__ import annotations
+
 import subprocess
 from threading import Event, Thread
 
+import psutil
+from run import (
+    HERE,
+    ROOT,
+    dump,
+    feature_matrix,
+    make_model,
+    np,
+    pl,
+    threadpool_limits,
+    time,
+)
 
-def gpu_memory():
+
+def gpu_memory() -> float | None:
+    """Read the global GPU memory use reported by nvidia-smi."""
     try:
         raw = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
@@ -19,7 +33,8 @@ def gpu_memory():
         return None
 
 
-def main():
+def main() -> None:
+    """Measure warmed-up fit, prediction, system memory, and GPU memory."""
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
     x, _ = feature_matrix(frame)
     y = frame["soh"].to_numpy()
@@ -36,14 +51,16 @@ def main():
             stop = Event()
             proc = psutil.Process()
 
-            def monitor():
+            def monitor(
+                stop: Event, samples: list[float], rss: list[float], proc: psutil.Process
+            ) -> None:
                 while not stop.wait(0.15):
                     value = gpu_memory()
                     if value is not None:
                         samples.append(value)
                     rss.append(proc.memory_info().rss / 2**20)
 
-            worker = Thread(target=monitor)
+            worker = Thread(target=monitor, args=(stop, samples, rss, proc))
             worker.start()
             try:
                 with threadpool_limits(limits=2):

@@ -1,16 +1,36 @@
 """Joint optimization of balance, augmentation weight/noise and feature space."""
 
-from pathlib import Path
+from __future__ import annotations
+
 import sys
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from run import *
 from augmentation.curves import augment
-from experiments.features.curve_features import extra_features
+from run import (
+    HERE,
+    ROOT,
+    StandardScaler,
+    argparse,
+    dump,
+    extended_metrics,
+    feature_matrix,
+    groups,
+    make_model,
+    np,
+    objective_score,
+    optuna,
+    pl,
+    splits,
+    weights,
+)
 from sklearn.decomposition import PCA
 
+from experiments.features.curve_features import extra_features
 
-def main():
+
+def main() -> None:
+    """Optimize balance, features, augmentation and model parameters jointly."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--seconds", type=int, default=600)
@@ -29,14 +49,14 @@ def main():
     ]
     study = optuna.create_study(
         study_name="joint_xgboost",
-        storage=f'sqlite:///{(out/"optuna.db").as_posix()}',
+        storage=f"sqlite:///{(out / 'optuna.db').as_posix()}",
         load_if_exists=True,
         direction="minimize",
         sampler=optuna.samplers.TPESampler(seed=42, n_startup_trials=4),
         pruner=optuna.pruners.MedianPruner(n_startup_trials=4, n_warmup_steps=2),
     )
 
-    def objective(trial):
+    def objective(trial: optuna.Trial) -> float:
         method = trial.suggest_categorical(
             "balance", ["none", "cell", "chemistry", "source", "density", "combined"]
         )
@@ -44,9 +64,7 @@ def main():
         count = trial.suggest_categorical("synthetic_count", [0, 1000, 5000])
         sw = trial.suggest_float("synthetic_weight", 0.1, 0.7)
         noise = trial.suggest_float("noise", 0.005, 0.05)
-        feature = trial.suggest_categorical(
-            "features", ["original67", "extended", "pca15"]
-        )
+        feature = trial.suggest_categorical("features", ["original67", "extended", "pca15"])
         depth = trial.suggest_int("depth", 3, 5)
         scores = {}
         for i, (name, tr, te) in enumerate(folds):
@@ -69,14 +87,10 @@ def main():
             if feature == "pca15":
                 scale = StandardScaler().fit(a, sample_weight=w)
                 pca = PCA(n_components=15, random_state=42).fit(scale.transform(a))
-                a, b = pca.transform(scale.transform(a)), pca.transform(
-                    scale.transform(b)
-                )
+                a, b = pca.transform(scale.transform(a)), pca.transform(scale.transform(b))
             model = make_model(
                 "xgboost",
-                dict(
-                    n_estimators=120, max_depth=depth, learning_rate=0.06, reg_lambda=3
-                ),
+                dict(n_estimators=120, max_depth=depth, learning_rate=0.06, reg_lambda=3),
                 2,
             ).fit(a, target, sample_weight=w)
             scores[name] = extended_metrics(y[te], model.predict(b), cells[te])
@@ -86,9 +100,7 @@ def main():
         trial.set_user_attr("metrics", scores)
         return objective_score(scores)
 
-    remaining = max(
-        0, args.trials - len([t for t in study.trials if t.state.is_finished()])
-    )
+    remaining = max(0, args.trials - len([t for t in study.trials if t.state.is_finished()]))
     if remaining:
         study.optimize(objective, n_trials=remaining, timeout=args.seconds, n_jobs=1)
     best = study.best_trial

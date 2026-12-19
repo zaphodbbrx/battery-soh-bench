@@ -1,26 +1,38 @@
-from run import *
+"""Analyze distributions, correlations, and synthetic data quality."""
+
+from __future__ import annotations
+
+import matplotlib
 from augmentation.curves import augment
+from run import (
+    HERE,
+    ROOT,
+    StandardScaler,
+    dump,
+    feature_matrix,
+    groups,
+    np,
+    pl,
+)
 from scipy.stats import wasserstein_distance
 from sklearn.decomposition import PCA
-from sklearn.metrics import roc_auc_score
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import GroupShuffleSplit
-import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
-def main():
+def main() -> None:
+    """Analyze the training distribution and augmentation quality."""
     out = HERE / "reports/data"
     out.mkdir(parents=True, exist_ok=True)
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
     x, _ = feature_matrix(frame)
     cells, source, chem = groups(frame)
     y = frame["soh"].to_numpy()
-    summary = pl.DataFrame(
-        {"cell": cells, "chemistry": chem, "source": source, "soh": y}
-    )
+    summary = pl.DataFrame({"cell": cells, "chemistry": chem, "source": source, "soh": y})
     summary.group_by("chemistry", "source").agg(
         pl.len().alias("windows"),
         pl.col("cell").n_unique().alias("cells"),
@@ -75,8 +87,7 @@ def main():
         out / "synthetic_quality.json",
         {
             "standardized_wasserstein": [
-                float(wasserstein_distance(xr[:, i], zs[:, i]))
-                for i in range(x.shape[1])
+                float(wasserstein_distance(xr[:, i], zs[:, i])) for i in range(x.shape[1])
             ],
             "group_discriminator_auc": float(
                 roc_auc_score(labels[te], model.predict_proba(features[te])[:, 1])

@@ -1,53 +1,55 @@
 """Budgeted continuation of STANDARD, prioritizing transfer and aged cells."""
 
-from pathlib import Path
-import sys
+from __future__ import annotations
+
 import argparse
 import json
 import os
-import time
 import shutil
-import hashlib
+import time
+from pathlib import Path
+from typing import Any
+
 import psutil
 from catboost import CatBoostError
-from xgboost.core import XGBoostError
-
+from components import components
 from run import (
+    BOUNDS,
     HERE,
     ROOT,
     TEAM,
-    BOUNDS,
     dump,
-    fit_original,
-    predict_original,
-    make_model,
-    weights,
-    feature_matrix,
-    groups,
-    splits,
     extended_metrics,
-    save_submission,
+    feature_matrix,
+    fit_original,
+    groups,
     joblib,
+    make_model,
     np,
-    pl,
     optuna,
+    pl,
+    predict_original,
+    save_submission,
+    splits,
     threadpool_limits,
+    weights,
 )
-from components import components
-from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA
-from sklearn.neighbors import NearestNeighbors
 from sklearn.model_selection import GroupKFold
-from bsb.validate_submission import validate_submission
+from sklearn.neighbors import NearestNeighbors
+from sklearn.preprocessing import StandardScaler
+from xgboost.core import XGBoostError
+
 from bsb.config import load_config
-from scipy.optimize import minimize
+from bsb.validate_submission import validate_submission
 
 
-def load_json(path):
+def load_json(path: Path) -> Any:
+    """Load UTF-8 JSON from disk."""
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def target_score(scores, reference):
+def target_score(scores: dict[str, dict[str, Any]], reference: dict[str, dict[str, Any]]) -> float:
     """Absolute pp loss with explicit penalty for degraded transfer/aged scores."""
     terms = [
         ("chem/NCA", "cell_mae", 0.19),
@@ -84,7 +86,7 @@ def target_score(scores, reference):
     return float((total + 2.5 * penalty) / mass)
 
 
-def transfer_guard(scores, standard):
+def transfer_guard(scores: dict[str, dict[str, Any]], standard: dict[str, Any]) -> bool:
     """Allow at most 0.05 pp regression in the prioritized cell-level metrics."""
     checks = [
         ("chem/NCA", "cell_mae"),
@@ -92,12 +94,11 @@ def transfer_guard(scores, standard):
         ("chem/NCA", "aged_cell_mae"),
         ("source/sandia", "aged_cell_mae"),
     ]
-    return all(
-        scores[fold][metric] <= standard[fold][metric] + 0.05 for fold, metric in checks
-    )
+    return all(scores[fold][metric] <= standard[fold][metric] + 0.05 for fold, metric in checks)
 
 
-def model_params(cfg):
+def model_params(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Convert trial parameters into an estimator configuration."""
     common = dict(learning_rate=cfg["lr"])
     if cfg["model"] == "catboost":
         return dict(
@@ -108,9 +109,7 @@ def model_params(cfg):
             bootstrap_type="Bernoulli",
             subsample=cfg["subsample"],
             rsm=cfg["columns"],
-            loss_function={"rmse": "RMSE", "mae": "MAE", "huber": "Huber:delta=0.03"}[
-                cfg["loss"]
-            ],
+            loss_function={"rmse": "RMSE", "mae": "MAE", "huber": "Huber:delta=0.03"}[cfg["loss"]],
         )
     return dict(
         **common,
@@ -129,7 +128,8 @@ def model_params(cfg):
     )
 
 
-def suggest(trial):
+def suggest(trial: optuna.Trial) -> dict[str, Any]:
+    """Sample a complete candidate configuration from Optuna."""
     return dict(
         model=trial.suggest_categorical("model", ["catboost", "xgboost"]),
         learning=trial.suggest_categorical("learning", ["residual", "direct"]),
@@ -156,7 +156,10 @@ def suggest(trial):
     )
 
 
-def sample_weights(y, cells, chem, source, cfg):
+def sample_weights(
+    y: np.ndarray, cells: np.ndarray, chem: np.ndarray, source: np.ndarray, cfg: dict[str, Any]
+) -> np.ndarray:
+    """Compute fold-local sample weights for chemistry and aging."""
     w = weights(y, cells, chem, source, cfg["balance"], cfg["power"])
     w *= 1 + cfg["age"] * np.maximum(0, 0.9 - y)
     w *= np.where(np.isin(chem, ["NCA", "NMC"]), 1 + cfg["rare"], 1.0)
@@ -164,7 +167,14 @@ def sample_weights(y, cells, chem, source, cfg):
     return w / w.mean()
 
 
-def prepare_features(x, base, mode, scaler=None, pca=None):
+def prepare_features(
+    x: np.ndarray,
+    base: np.ndarray,
+    mode: str,
+    scaler: StandardScaler | None = None,
+    pca: PCA | None = None,
+) -> tuple[np.ndarray, StandardScaler | None, PCA | None]:
+    """Transform features and append the base SOH forecast."""
     if mode == "original67":
         return np.column_stack([x, base]), None, None
     if scaler is None:
@@ -177,7 +187,10 @@ def prepare_features(x, base, mode, scaler=None, pca=None):
     return np.column_stack([a, base]), scaler, pca
 
 
-def correction(model, features, base, distance, cfg):
+def correction(
+    model: Any, features: np.ndarray, base: np.ndarray, distance: np.ndarray, cfg: dict[str, Any]
+) -> np.ndarray:
+    """Apply a bounded direct or residual correction to the base forecast."""
     raw = model.predict(features)
     delta = raw if cfg["learning"] == "residual" else raw - base
     factor = (
@@ -192,7 +205,9 @@ def correction(model, features, base, distance, cfg):
 
 
 class Research:
-    def __init__(self, out, threads):
+    """Manage the prior models, fold caches, and candidate evaluation."""
+
+    def __init__(self, out: Path, threads: int) -> None:
         self.out = out
         self.threads = threads
         self.train = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -213,13 +228,9 @@ class Research:
             "cells/3",
             "chem/LFP",
         ]
-        self.folds.sort(
-            key=lambda f: order.index(f[0]) if f[0] in order else len(order)
-        )
+        self.folds.sort(key=lambda f: order.index(f[0]) if f[0] in order else len(order))
         self.reference = load_json(HERE / "reports/standard/baseline_train_folds.json")
-        self.prior_metrics = load_json(HERE / "reports/final/metrics.json")[
-            "train_folds"
-        ]
+        self.prior_metrics = load_json(HERE / "reports/final/metrics.json")["train_folds"]
         self.guard_reference = {
             name: {
                 key: (
@@ -236,9 +247,9 @@ class Research:
         self.cache = {}
         self.prior_predictions = {}
         known = pl.read_parquet(HERE / "reports/final/oof_predictions.parquet")
-        original = pl.read_parquet(
-            HERE / "reports/standard/oof_predictions.parquet"
-        ).filter(pl.col("model") == "original")
+        original = pl.read_parquet(HERE / "reports/standard/oof_predictions.parquet").filter(
+            pl.col("model") == "original"
+        )
         for name, tr, te in self.folds:
             assert not set(self.cells[tr]) & set(self.cells[te])
             priors = []
@@ -248,24 +259,29 @@ class Research:
                 priors.append(part["prediction"].to_numpy())
             self.prior_predictions[name] = np.column_stack(priors)
 
-    def fit_priors(self, x, y, cells, chem, source):
+    def fit_priors(
+        self, x: np.ndarray, y: np.ndarray, cells: np.ndarray, chem: np.ndarray, source: np.ndarray
+    ) -> tuple[dict[str, Any], Any]:
+        """Fit the original ensemble and STANDARD CatBoost on the supplied data."""
         domains = np.char.add(np.char.add(source, "/"), chem)
         base = fit_original(x, y, cells, domains, self.shape, self.sel)
         tree = self.standard["catboost"]
         w = weights(y, cells, chem, source, tree["balance"], tree["power"])
-        cat = make_model("catboost", tree["params"], self.threads).fit(
-            x, y, sample_weight=w
-        )
+        cat = make_model("catboost", tree["params"], self.threads).fit(x, y, sample_weight=w)
         return base, cat
 
-    def predict_priors(self, bundle, x):
+    def predict_priors(self, bundle: tuple[dict[str, Any], Any], x: np.ndarray) -> np.ndarray:
+        """Return STANDARD and original predictions in that order."""
         base, cat = bundle
         p = components(base, x)
         p["catboost"] = np.clip(cat.predict(x), *BOUNDS)
         standard = sum(w * p[n] for n, w in self.composition.items() if w > 1e-9)
         return np.column_stack([np.clip(standard, *BOUNDS), predict_original(base, x)])
 
-    def inner_priors(self, x, y, cells, chem, source):
+    def inner_priors(
+        self, x: np.ndarray, y: np.ndarray, cells: np.ndarray, chem: np.ndarray, source: np.ndarray
+    ) -> np.ndarray:
+        """Build cross-fitted prior predictions using disjoint cell groups."""
         prediction = np.empty((len(y), 2))
         for a, b in GroupKFold(3, shuffle=True, random_state=42).split(x, y, cells):
             assert not set(cells[a]) & set(cells[b])
@@ -274,10 +290,13 @@ class Research:
             )
         return prediction
 
-    def cache_fold(self, name, tr, te):
+    def cache_fold(
+        self, name: str, tr: np.ndarray, te: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Load or compute the prior predictions and OOD distances for a fold."""
         if name in self.cache:
             return self.cache[name]
-        path = self.out / f'cache_{name.replace("/","_")}.npz'
+        path = self.out / f"cache_{name.replace('/', '_')}.npz"
         if path.exists():
             saved = np.load(path)
             assert np.array_equal(saved["tr"], tr) and np.array_equal(saved["te"], te)
@@ -291,29 +310,33 @@ class Research:
             temp.replace(path)
         scaler = StandardScaler().fit(self.x[tr])
         nn = NearestNeighbors(n_neighbors=5).fit(scaler.transform(self.x[tr]))
-        distance = nn.kneighbors(scaler.transform(self.x[te]))[0].mean(
-            axis=1
-        ) / np.sqrt(self.x.shape[1])
+        distance = nn.kneighbors(scaler.transform(self.x[te]))[0].mean(axis=1) / np.sqrt(
+            self.x.shape[1]
+        )
         data = (inner, self.prior_predictions[name], distance)
         self.cache[name] = data
         return data
 
-    def fold_prediction(self, name, tr, te, cfg):
+    def fold_prediction(
+        self, name: str, tr: np.ndarray, te: np.ndarray, cfg: dict[str, Any]
+    ) -> np.ndarray:
+        """Fit one candidate on a training fold and predict held-out cells."""
         inner, outer, distance = self.cache_fold(name, tr, te)
         j = 0 if cfg["prior"] == "standard" else 1
         base_tr, base_te = inner[:, j], outer[:, j]
         a, scaler, pca = prepare_features(self.x[tr], base_tr, cfg["features"])
         b, _, _ = prepare_features(self.x[te], base_te, cfg["features"], scaler, pca)
         target = self.y[tr] - base_tr if cfg["learning"] == "residual" else self.y[tr]
-        w = sample_weights(
-            self.y[tr], self.cells[tr], self.chem[tr], self.source[tr], cfg
-        )
+        w = sample_weights(self.y[tr], self.cells[tr], self.chem[tr], self.source[tr], cfg)
         model = make_model(cfg["model"], model_params(cfg), self.threads).fit(
             a, target, sample_weight=w
         )
         return correction(model, b, base_te, distance, cfg)
 
-    def evaluate(self, cfg, trial=None, deadline=None):
+    def evaluate(
+        self, cfg: dict[str, Any], trial: optuna.Trial | None = None, deadline: float | None = None
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, np.ndarray]]:
+        """Evaluate the candidate on ordered train-only validation folds."""
         scores = {}
         predictions = {}
         for i, (name, tr, te) in enumerate(self.folds):
@@ -328,7 +351,8 @@ class Research:
                     raise optuna.TrialPruned()
         return scores, predictions
 
-    def fit_candidate(self, frame, cfg):
+    def fit_candidate(self, frame: pl.DataFrame, cfg: dict[str, Any] | None) -> dict[str, Any]:
+        """Refit a candidate and its preprocessing on public labeled data."""
         x, _ = feature_matrix(frame)
         y = frame["soh"].to_numpy()
         cells, source, chem = groups(frame)
@@ -355,23 +379,23 @@ class Research:
             nn=nn,
         )
 
-    def predict_candidate(self, bundle, frame):
+    def predict_candidate(self, bundle: dict[str, Any], frame: pl.DataFrame) -> np.ndarray:
+        """Predict SOH using a saved candidate and its preprocessing."""
         x, _ = feature_matrix(frame)
         priors = self.predict_priors(bundle["priors"], x)
         cfg = bundle["config"]
         if cfg is None:
             return priors[:, 0]
         base = priors[:, 0 if cfg["prior"] == "standard" else 1]
-        a, _, _ = prepare_features(
-            x, base, cfg["features"], bundle["scaler"], bundle["pca"]
-        )
-        distance = bundle["nn"].kneighbors(bundle["distance_scaler"].transform(x))[
-            0
-        ].mean(axis=1) / np.sqrt(x.shape[1])
+        a, _, _ = prepare_features(x, base, cfg["features"], bundle["scaler"], bundle["pca"])
+        distance = bundle["nn"].kneighbors(bundle["distance_scaler"].transform(x))[0].mean(
+            axis=1
+        ) / np.sqrt(x.shape[1])
         return correction(bundle["model"], a, base, distance, cfg)
 
 
-def seed_trials(study, standard):
+def seed_trials(study: optuna.Study, standard: dict[str, Any]) -> None:
+    """Initialize the search with the previously selected STANDARD configurations."""
     if study.trials:
         return
     for name in ("catboost", "xgboost"):
@@ -405,7 +429,8 @@ def seed_trials(study, standard):
         )
 
 
-def main():
+def main() -> None:
+    """Run the resumable chemistry-transfer optimization."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--trials", type=int, default=500)
@@ -430,13 +455,8 @@ def main():
             and psutil.pid_exists(previous_pid)
         ):
             try:
-                if any(
-                    "full_targeted.py" in arg
-                    for arg in psutil.Process(previous_pid).cmdline()
-                ):
-                    raise SystemExit(
-                        f"A FULL process is already running (PID {previous_pid})"
-                    )
+                if any("full_targeted.py" in arg for arg in psutil.Process(previous_pid).cmdline()):
+                    raise SystemExit(f"A FULL process is already running (PID {previous_pid})")
             except psutil.NoSuchProcess:
                 pass
     def_status = {
@@ -452,13 +472,11 @@ def main():
             research = Research(out, min(4, args.threads))
             study = optuna.create_study(
                 study_name="FULL_transfer_residual",
-                storage=f'sqlite:///{(out/"optuna.db").as_posix()}',
+                storage=f"sqlite:///{(out / 'optuna.db').as_posix()}",
                 direction="minimize",
                 load_if_exists=True,
                 sampler=optuna.samplers.TPESampler(seed=42, n_startup_trials=12),
-                pruner=optuna.pruners.MedianPruner(
-                    n_startup_trials=12, n_warmup_steps=3
-                ),
+                pruner=optuna.pruners.MedianPruner(n_startup_trials=12, n_warmup_steps=3),
             )
             for trial in study.get_trials(
                 deepcopy=False, states=(optuna.trial.TrialState.RUNNING,)
@@ -469,33 +487,25 @@ def main():
                     skip_if_finished=True,
                 )
             seed_trials(study, research.standard)
-            reference_score = target_score(
-                research.prior_metrics, research.guard_reference
-            )
+            reference_score = target_score(research.prior_metrics, research.guard_reference)
             dump(
                 out / "baseline.json",
                 {
                     "standard_score": reference_score,
-                    "original_score": target_score(
-                        research.reference, research.guard_reference
-                    ),
+                    "original_score": target_score(research.reference, research.guard_reference),
                     "standard_folds": research.prior_metrics,
                     "original_folds": research.reference,
                 },
             )
 
-            def objective(trial):
+            def objective(trial: optuna.Trial) -> float:
                 cfg = suggest(trial)
                 scores, _ = research.evaluate(cfg, trial, search_deadline)
                 trial.set_user_attr("metrics", scores)
                 return target_score(scores, research.guard_reference)
 
-            def callback(study, trial):
-                complete = [
-                    t
-                    for t in study.trials
-                    if t.state == optuna.trial.TrialState.COMPLETE
-                ]
+            def callback(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
+                complete = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
                 best = min(complete, key=lambda t: t.value) if complete else None
                 dump(
                     status,
@@ -523,9 +533,7 @@ def main():
                 if time.monotonic() >= search_deadline:
                     study.stop()
 
-            remaining = max(
-                0, args.trials - sum(t.state.is_finished() for t in study.trials)
-            )
+            remaining = max(0, args.trials - sum(t.state.is_finished() for t in study.trials))
             if remaining and time.monotonic() < search_deadline:
                 study.optimize(
                     objective,
@@ -542,21 +550,11 @@ def main():
                     ),
                 )
             complete = sorted(
-                [
-                    t
-                    for t in study.trials
-                    if t.state == optuna.trial.TrialState.COMPLETE
-                ],
+                [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE],
                 key=lambda t: t.value,
             )
-            leaderboard = [
-                {"trial": t.number, "score": t.value, **t.params} for t in complete
-            ]
-            (
-                pl.DataFrame(leaderboard).write_csv(out / "leaderboard.csv")
-                if leaderboard
-                else None
-            )
+            leaderboard = [{"trial": t.number, "score": t.value, **t.params} for t in complete]
+            (pl.DataFrame(leaderboard).write_csv(out / "leaderboard.csv") if leaderboard else None)
             cfg = None
             selected_score = reference_score
             selected_metrics = research.prior_metrics
@@ -572,9 +570,7 @@ def main():
             if feasible:
                 cfg = feasible[0].params
                 selected_metrics, selected_predictions = research.evaluate(cfg)
-                selected_score = target_score(
-                    selected_metrics, research.guard_reference
-                )
+                selected_score = target_score(selected_metrics, research.guard_reference)
                 if selected_score >= reference_score or not transfer_guard(
                     selected_metrics, research.prior_metrics
                 ):
@@ -582,8 +578,7 @@ def main():
                     selected_score = reference_score
                     selected_metrics = research.prior_metrics
                     selected_predictions = {
-                        n: research.prior_predictions[n][:, 0]
-                        for n, _, _ in research.folds
+                        n: research.prior_predictions[n][:, 0] for n, _, _ in research.folds
                     }
             dump(
                 status,
@@ -647,15 +642,11 @@ def main():
                 final = research.fit_candidate(pl.concat([research.train, val]), cfg)
                 prediction = research.predict_candidate(final, test)
                 joblib.dump(final, out / "model.joblib", compress=3)
-                reloaded = research.predict_candidate(
-                    joblib.load(out / "model.joblib"), test
-                )
+                reloaded = research.predict_candidate(joblib.load(out / "model.joblib"), test)
                 if not np.allclose(prediction, reloaded, atol=1e-10, rtol=0):
                     raise ValueError("Reloaded model predictions differ")
                 save_submission(
-                    pl.DataFrame(
-                        {"fragment_id": test["fragment_id"], "soh_pred": prediction}
-                    ),
+                    pl.DataFrame({"fragment_id": test["fragment_id"], "soh_pred": prediction}),
                     out / "submission.csv",
                 )
             valid = validate_submission(
@@ -676,9 +667,7 @@ def main():
                             "standard": old,
                             "full_selected": new,
                             "delta_pp": (
-                                new - old
-                                if new is not None and old is not None
-                                else None
+                                new - old if new is not None and old is not None else None
                             ),
                         }
                     )
@@ -700,13 +689,11 @@ def main():
                     "train_folds": selected_metrics,
                     "standard_folds": research.prior_metrics,
                     "official_val": vm,
-                    "official_val_standard": load_json(
-                        HERE / "reports/final/metrics.json"
-                    )["official_val"],
+                    "official_val_standard": load_json(HERE / "reports/final/metrics.json")[
+                        "official_val"
+                    ],
                     "completed_trials": len(complete),
-                    "total_finished_trials": sum(
-                        t.state.is_finished() for t in study.trials
-                    ),
+                    "total_finished_trials": sum(t.state.is_finished() for t in study.trials),
                     "submission_rows": valid.n_rows,
                 },
             )
@@ -725,8 +712,14 @@ def main():
             lines = [
                 "# FULL — перенос SOH",
                 "",
-                f"Завершено {result['finished']} попыток, из них {len(complete)} полностью оценены.",
-                f"Выбран вариант: {result['selected']}. Target score STANDARD {reference_score:.5f}, итог {selected_score:.5f}.",
+                (
+                    f"Завершено {result['finished']} попыток, из них {len(complete)} "
+                    "полностью оценены."
+                ),
+                (
+                    f"Выбран вариант: {result['selected']}. Target score STANDARD "
+                    f"{reference_score:.5f}, итог {selected_score:.5f}."
+                ),
                 "",
                 "| Метрика | STANDARD | FULL итог |",
                 "|---|---:|---:|",
@@ -747,14 +740,20 @@ def main():
                     and row["standard"] is not None
                 ):
                     lines.append(
-                        f"| {row['fold']} | {row['metric']} | {row['standard']:.4f} | {row['full_selected']:.4f} |"
+                        f"| {row['fold']} | {row['metric']} | {row['standard']:.4f} "
+                        f"| {row['full_selected']:.4f} |"
                     )
             lines.extend(
                 [
                     "",
-                    "Выбор только по train OOF. Официальная validation используется для оценки после фиксации конфигурации. Сохранены раздельные модели, OOF, метрики, Optuna SQLite и проверенный экспериментальный сабмит.",
+                    (
+                        "Выбор только по train OOF. Официальная validation "
+                        "используется для оценки после фиксации конфигурации. "
+                        "Сохранены раздельные модели, OOF, метрики, Optuna SQLite и "
+                        "проверенный экспериментальный сабмит."
+                    ),
                     "",
-                    f"Время работы: {result['elapsed_seconds']/60:.1f} мин.",
+                    f"Время работы: {result['elapsed_seconds'] / 60:.1f} мин.",
                 ]
             )
             (out / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf8")

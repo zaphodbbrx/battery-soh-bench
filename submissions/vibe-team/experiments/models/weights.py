@@ -1,17 +1,25 @@
 """Fold-local weights for continuous regression."""
 
+from __future__ import annotations
+
 import numpy as np
 from scipy.stats import gaussian_kde
 
 
-def weights(y, cells, chemistry, source, method="none", power=0.5):
+def weights(
+    y: np.ndarray,
+    cells: np.ndarray,
+    chemistry: np.ndarray,
+    source: np.ndarray,
+    method: str = "none",
+    power: float = 0.5,
+) -> np.ndarray:
+    """Calculate normalized training weights for the selected balancing scheme."""
     result = np.ones(len(y), dtype=float)
     factors = {"cell": cells, "chemistry": chemistry, "source": source}
     for key, labels in factors.items():
         if method in (key, "combined"):
-            _, inverse, counts = np.unique(
-                labels, return_inverse=True, return_counts=True
-            )
+            _, inverse, counts = np.unique(labels, return_inverse=True, return_counts=True)
             result *= (len(y) / counts[inverse]) ** power
     if method in ("soh", "combined"):
         result *= (1 + 10 * np.maximum(0, 0.9 - y)) ** power

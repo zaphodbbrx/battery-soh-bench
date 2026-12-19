@@ -1,11 +1,29 @@
 """Screen continuous resampling and weighted SVR preprocessing."""
 
-from run import *
+from __future__ import annotations
+
 from augmentation.resampling import resample
+from run import (
+    HERE,
+    ROOT,
+    StandardScaler,
+    extended_metrics,
+    feature_matrix,
+    groups,
+    make_model,
+    np,
+    pl,
+    splits,
+    time,
+    weights,
+)
 from sklearn.svm import SVR
 
 
-def whitened(xtr, xte, w, whiten):
+def whitened(
+    xtr: np.ndarray, xte: np.ndarray, w: np.ndarray, whiten: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply fold-local weighted scaling and optional whitening."""
     scaler = StandardScaler().fit(xtr, sample_weight=w)
     a, b = scaler.transform(xtr), scaler.transform(xte)
     if whiten:
@@ -16,7 +34,8 @@ def whitened(xtr, xte, w, whiten):
     return a, b
 
 
-def main():
+def main() -> None:
+    """Compare resampling and weighted SVR preprocessing."""
     out = HERE / "reports/resampling"
     out.mkdir(parents=True, exist_ok=True)
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -49,9 +68,7 @@ def main():
                     0.5,
                 )
                 a, b = whitened(a, b, w, method == "svr_whitened")
-                model = SVR(C=1, epsilon=0.015, gamma="scale").fit(
-                    a, yt, sample_weight=w
-                )
+                model = SVR(C=1, epsilon=0.015, gamma="scale").fit(a, yt, sample_weight=w)
             else:
                 sx, sy, p1, p2 = resample(a, yt, cells[tr], domains[tr], method, 42)
                 assert not (set(cells[tr[p1]]) | set(cells[tr[p2]])) & set(cells[te])
@@ -61,18 +78,14 @@ def main():
                         "parent_b": frame["fragment_id"][tr[p2]],
                         "soh": sy,
                     }
-                ).write_parquet(
-                    out / f'{method}_{f.replace("/","_")}_provenance.parquet'
-                )
+                ).write_parquet(out / f"{method}_{f.replace('/', '_')}_provenance.parquet")
                 if method == "undersample":
                     a, yt = sx, sy
                 else:
                     a, yt = np.vstack([a, sx]), np.r_[yt, sy]
                 model = make_model(
                     "xgboost",
-                    dict(
-                        n_estimators=120, max_depth=4, learning_rate=0.06, reg_lambda=3
-                    ),
+                    dict(n_estimators=120, max_depth=4, learning_rate=0.06, reg_lambda=3),
                     2,
                 ).fit(a, yt)
             result = dict(

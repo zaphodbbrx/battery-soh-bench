@@ -1,18 +1,25 @@
+"""Build and fit regressors with bounded computational resources."""
+
+from __future__ import annotations
+
+from typing import Any
+
 import numpy as np
 from catboost import CatBoostRegressor
-from xgboost import XGBRegressor
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import ElasticNet
-from sklearn.pipeline import make_pipeline
-from sklearn.model_selection import GroupShuffleSplit
 from sklearn.ensemble import (
     ExtraTreesRegressor,
-    RandomForestRegressor,
     HistGradientBoostingRegressor,
+    RandomForestRegressor,
 )
+from sklearn.linear_model import ElasticNet
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from xgboost import XGBRegressor
 
 
-def make_model(name, params, threads, device="cpu"):
+def make_model(name: str, params: dict[str, Any], threads: int, device: str = "cpu") -> Any:
+    """Construct a supported regressor with reproducible settings."""
     p = dict(params)
     if name == "catboost":
         if device == "gpu":
@@ -35,9 +42,7 @@ def make_model(name, params, threads, device="cpu"):
             device="cuda" if device == "gpu" else "cpu",
         )
     if name == "elastic":
-        return make_pipeline(
-            StandardScaler(), ElasticNet(alpha=0.001, l1_ratio=0.5, max_iter=5000)
-        )
+        return make_pipeline(StandardScaler(), ElasticNet(alpha=0.001, l1_ratio=0.5, max_iter=5000))
     if name == "extra":
         return ExtraTreesRegressor(
             n_estimators=150, min_samples_leaf=3, n_jobs=threads, random_state=42
@@ -51,7 +56,15 @@ def make_model(name, params, threads, device="cpu"):
     raise ValueError(name)
 
 
-def early_stop_fit(name, params, threads, x, y, cells, sample_weight):
+def early_stop_fit(
+    name: str,
+    params: dict[str, Any],
+    threads: int,
+    x: np.ndarray,
+    y: np.ndarray,
+    cells: np.ndarray,
+    sample_weight: np.ndarray,
+) -> Any:
     """Use a disjoint training-only cell split to select boosting length, then refit."""
     train, stop = next(
         GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42).split(x, y, cells)
@@ -83,4 +96,3 @@ def early_stop_fit(name, params, threads, x, y, cells, sample_weight):
     final = make_model(name, dict(params, **{key: fitted}), threads)
     final.fit(x, y, sample_weight=sample_weight)
     return final
-

@@ -1,6 +1,9 @@
 """Fold-local monotone charge-curve augmentation and provenance."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+
 import numpy as np
 import polars as pl
 from scipy.ndimage import gaussian_filter1d
@@ -8,13 +11,14 @@ from scipy.ndimage import gaussian_filter1d
 
 @dataclass(frozen=True)
 class SyntheticBatch:
+    """Store synthetic windows and the identifiers of their parent cells."""
+
     frame: pl.DataFrame
     parents: np.ndarray
 
 
-def augment(
-    frame: pl.DataFrame, count: int, seed: int, noise: float = 0.015
-) -> SyntheticBatch:
+def augment(frame: pl.DataFrame, count: int, seed: int, noise: float = 0.015) -> SyntheticBatch:
+    """Augment charge increments while retaining parent labels and provenance."""
     if count < 1 or noise < 0:
         raise ValueError("count must be positive and noise nonnegative")
     rng = np.random.default_rng(seed)

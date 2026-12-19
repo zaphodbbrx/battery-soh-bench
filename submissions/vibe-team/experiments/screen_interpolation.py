@@ -1,8 +1,23 @@
-from run import *
+"""Evaluate fold-local interpolation of compatible charge windows."""
+
+from __future__ import annotations
+
 from augmentation.curves import interpolate
+from run import (
+    HERE,
+    ROOT,
+    extended_metrics,
+    feature_matrix,
+    groups,
+    make_model,
+    np,
+    pl,
+    splits,
+)
 
 
-def main():
+def main() -> None:
+    """Evaluate interpolation-based augmentation on held-out groups."""
     out = HERE / "reports/interpolation"
     out.mkdir(parents=True, exist_ok=True)
     f = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -23,7 +38,7 @@ def main():
                 "parent_fragment_id",
                 "second_parent_fragment_id",
                 "soh",
-            ).write_parquet(out / f'{name.replace("/","_")}_{n}.parquet')
+            ).write_parquet(out / f"{name.replace('/', '_')}_{n}.parquet")
             model = make_model(
                 "xgboost",
                 dict(n_estimators=120, max_depth=4, learning_rate=0.06, reg_lambda=3),

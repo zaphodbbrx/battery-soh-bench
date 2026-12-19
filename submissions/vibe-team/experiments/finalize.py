@@ -1,11 +1,25 @@
 """Consolidate measured runs and refit the train-OOF-selected candidate."""
 
-from run import *
+from __future__ import annotations
+
 import shutil
 import subprocess
 
+from run import (
+    HERE,
+    ROOT,
+    dump,
+    groups,
+    json,
+    np,
+    pl,
+    splits,
+    sys,
+)
 
-def main():
+
+def main() -> None:
+    """Select and export the final candidate using training OOF scores."""
     report = HERE / "reports"
     out = report / "final"
     out.mkdir(parents=True, exist_ok=True)
@@ -76,9 +90,7 @@ def main():
         [p for p in candidates if p["candidate"] == "component_strict"],
         key=lambda p: p["score"],
     )
-    standard = next(
-        p for p in candidates if p["mode"] == "standard" and p["candidate"] == "screen"
-    )
+    standard = next(p for p in candidates if p["mode"] == "standard" and p["candidate"] == "screen")
     for selection in (winner, strict, standard):
         root = selection["source"]
         candidate = selection["candidate"]
@@ -100,11 +112,7 @@ def main():
         shutil.copy2(final / filename, out / filename)
     shutil.copy2(root / "optuna.db", out / "optuna.db")
     if candidate.startswith("component"):
-        folder = (
-            "component_blend_strict"
-            if candidate == "component_strict"
-            else "component_blend"
-        )
+        folder = "component_blend_strict" if candidate == "component_strict" else "component_blend"
         m = json.loads((root / folder / "metrics.json").read_text())
         dump(out / "metrics.json", m)
         cfg = json.loads((root / "best_params.json").read_text())
@@ -133,15 +141,13 @@ def main():
                     "residual",
                     "balanced",
                 ):
-                    p = component.filter(
-                        (pl.col("fold") == fold) & (pl.col("model") == name)
-                    )
+                    p = component.filter((pl.col("fold") == fold) & (pl.col("model") == name))
                     assert np.allclose(p["actual"].to_numpy(), y[te])
                     v = p["prediction"].to_numpy()
                 else:
-                    p = trees.filter(
-                        (pl.col("fold") == fold) & (pl.col("model") == name)
-                    ).sort("row")
+                    p = trees.filter((pl.col("fold") == fold) & (pl.col("model") == name)).sort(
+                        "row"
+                    )
                     assert np.array_equal(p["row"].to_numpy(), te)
                     v = p["prediction"].to_numpy()
                 pred += w * v
@@ -162,9 +168,7 @@ def main():
         dump(out / "metrics.json", m)
         dump(
             out / "best_params.json",
-            json.loads((root / "best_params.json").read_text()).get(
-                winner["model"], {}
-            ),
+            json.loads((root / "best_params.json").read_text()).get(winner["model"], {}),
         )
         pl.read_parquet(root / "oof_predictions.parquet").filter(
             pl.col("model") == winner["model"]

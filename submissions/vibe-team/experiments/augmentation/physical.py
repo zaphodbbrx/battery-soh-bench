@@ -1,16 +1,20 @@
 """Illustrative inverse OCV model; parameters are unvalidated research assumptions."""
 
+from __future__ import annotations
+
 import numpy as np
 import polars as pl
+
 from .curves import SyntheticBatch
 
 
 def physical(frame: pl.DataFrame, count: int, seed: int) -> SyntheticBatch:
+    """Generate illustrative charge curves using the assumed OCV model."""
     rng = np.random.default_rng(seed)
     selected = frame[rng.integers(0, frame.height, size=count)]
     start = np.array(selected["v_start"])
     end = np.array(selected["v_end"])
-    v = np.linspace(start, end, 128, axis=1)
+    _v = np.linspace(start, end, 128, axis=1)
     current = np.array(selected["current"].to_list())
     temp = np.array(selected["temperature"].to_list())
     cell = np.array(selected["cell_id"].to_list())

@@ -1,9 +1,23 @@
 """Quantile regression and group-disjoint calibration, with measured coverage."""
 
-from run import *
+from __future__ import annotations
+
+from run import (
+    BOUNDS,
+    HERE,
+    ROOT,
+    GroupShuffleSplit,
+    dump,
+    feature_matrix,
+    groups,
+    make_model,
+    np,
+    pl,
+)
 
 
-def main():
+def main() -> None:
+    """Fit quantile regressors and evaluate interval coverage."""
     out = HERE / "reports/uncertainty"
     out.mkdir(parents=True, exist_ok=True)
     t = pl.read_parquet(ROOT / "data/fragments/train.parquet")
@@ -14,11 +28,7 @@ def main():
     yv = v["soh"].to_numpy()
     cells, _, _ = groups(t)
     vc = np.asarray(v["cell_id"].to_list())
-    tr, ca = next(
-        GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=42).split(
-            x, y, cells
-        )
-    )
+    tr, ca = next(GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=42).split(x, y, cells))
     assert not set(cells[tr]) & set(cells[ca])
     models = []
     for quantile in (0.05, 0.5, 0.95):
@@ -35,7 +45,7 @@ def main():
         model.fit(x[tr], y[tr])
         models.append(model)
 
-    def bounds(a):
+    def bounds(a: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         p = np.sort(np.column_stack([m.predict(a) for m in models]), axis=1)
         return p[:, 0], p[:, 1], p[:, 2]
 
@@ -43,14 +53,10 @@ def main():
     scores = np.maximum.reduce([lo - y[ca], y[ca] - hi, np.zeros(len(ca))])
     groupmax = np.array([scores[cells[ca] == c].max() for c in np.unique(cells[ca])])
 
-    def q(s):
-        return float(
-            np.quantile(
-                s, min(1, np.ceil((len(s) + 1) * 0.9) / len(s)), method="higher"
-            )
-        )
+    def q(s: np.ndarray) -> float:
+        return float(np.quantile(s, min(1, np.ceil((len(s) + 1) * 0.9) / len(s)), method="higher"))
 
-    lo, mid, hi = bounds(xv)
+    lo, _mid, hi = bounds(xv)
     result = {}
     for label, r in [
         ("raw_quantiles", 0),

@@ -1,10 +1,30 @@
 """Conservative blend selection using train-only OOF chemistry and age constraints."""
 
-from run import *
+from __future__ import annotations
+
+from typing import Any
+
+from run import (
+    BOUNDS,
+    HERE,
+    ROOT,
+    argparse,
+    dump,
+    extended_metrics,
+    feature_matrix,
+    groups,
+    joblib,
+    np,
+    pl,
+    predict_original,
+    save_submission,
+    splits,
+)
 from scipy.optimize import minimize
 
 
-def main():
+def main() -> None:
+    """Select nonnegative blend weights under domain constraints."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", default="quick")
     args = parser.parse_args()
@@ -30,10 +50,9 @@ def main():
     }
     folds = {f: np.sort(te) for f, te in folds.items()}
 
-    def measures(w):
+    def measures(w: np.ndarray) -> dict[str, dict[str, Any]]:
         return {
-            f: extended_metrics(target[te], matrix[f] @ w, cells[te])
-            for f, te in folds.items()
+            f: extended_metrics(target[te], matrix[f] @ w, cells[te]) for f, te in folds.items()
         }
 
     base = np.array([1.0, 0, 0, 0, 0])
@@ -45,7 +64,7 @@ def main():
         ("source/sandia", "aged_cell_mae"),
     ]
 
-    def score(w):
+    def score(w: np.ndarray) -> float:
         m = measures(w)
         return (
             0.25 * m["chem/NCA"]["cell_mae"]
@@ -56,7 +75,7 @@ def main():
             + 0.1 * np.mean([m[f]["cell_mae"] for f in folds if f.startswith("cells/")])
         )
 
-    def constraint(w):
+    def constraint(w: np.ndarray) -> np.ndarray:
         m = measures(w)
         return np.array([reference[f][k] - m[f][k] for f, k in constraints])
 
@@ -81,7 +100,7 @@ def main():
         "score": score(w),
         "baseline_score": score(base),
         "constraints": {
-            f"{f}/{k}": float(v) for (f, k), v in zip(constraints, constraint(w))
+            f"{f}/{k}": float(v) for (f, k), v in zip(constraints, constraint(w), strict=False)
         },
         "train_folds": measures(w),
     }
@@ -91,7 +110,7 @@ def main():
     yv = val["soh"].to_numpy()
     vcells = np.asarray(val["cell_id"].to_list())
 
-    def predict(x):
+    def predict(x: np.ndarray) -> np.ndarray:
         m = np.column_stack(
             [predict_original(model_bundle["original"], x)]
             + [model_bundle["models"][n].predict(x) for n in models[1:]]

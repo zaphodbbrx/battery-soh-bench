@@ -1,39 +1,49 @@
 """Train-only feature ablations and physical residual model."""
 
-from run import *
-from sklearn.decomposition import PCA
+from __future__ import annotations
 
-from sklearn.linear_model import Ridge
 from lightgbm import LGBMRegressor
-
-# Import new feature module without masking the original feature extraction module.
-import importlib.util
-
-spec = importlib.util.spec_from_file_location(
-    "curve_features", HERE / "features/curve_features.py"
+from run import (
+    HERE,
+    ROOT,
+    StandardScaler,
+    extended_metrics,
+    feature_matrix,
+    groups,
+    json,
+    make_model,
+    np,
+    pl,
+    splits,
+    time,
 )
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-from modeling import fit_v1
+from sklearn.decomposition import PCA
+from sklearn.linear_model import Ridge
+
+# Import original features only after run has initialized the module search path.
+# isort: split
 from features import (
-    PROTOCOL_COLUMNS,
-    VOLTAGE_COLUMNS,
     CHARGE_SHAPE_COLUMNS,
     LOG_GAIN_COLUMN,
+    PROTOCOL_COLUMNS,
+    VOLTAGE_COLUMNS,
 )
 
+from experiments.features.curve_features import extra_features, extra_features_v2
 
-def main():
+
+def main() -> None:
+    """Compare fold-local feature sets and selection strategies."""
     out = HERE / "reports/features"
     out.mkdir(parents=True, exist_ok=True)
     frame = pl.read_parquet(ROOT / "data/fragments/train.parquet")
-    x, shape = feature_matrix(frame)
-    extra = module.extra_features(frame)
-    extra_v2 = module.extra_features_v2(frame)
+    x, _shape = feature_matrix(frame)
+    extra = extra_features(frame)
+    extra_v2 = extra_features_v2(frame)
     raw = np.array(frame["q_norm"].to_list())
     curves = (raw - raw[:, 0, None]) / np.maximum(raw[:, -1] - raw[:, 0], 1e-8)[:, None]
     y = frame["soh"].to_numpy()
-    cells, source, chem = groups(frame)
+    cells, _source, _chem = groups(frame)
     folds = list(splits(frame, grouped=True))
     specs = [
         "all67",
@@ -52,10 +62,7 @@ def main():
     ]
     path = out / "ablation.csv"
     rows = pl.read_csv(path).to_dicts() if path.exists() else []
-    if any(
-        r["method"].startswith("select") and not r.get("selected_features")
-        for r in rows
-    ):
+    if any(r["method"].startswith("select") and not r.get("selected_features") for r in rows):
         rows = [r for r in rows if not r["method"].startswith("select")]
     completed = {(r["method"], r["fold"]) for r in rows}
     for name in specs:
@@ -76,26 +83,21 @@ def main():
             elif name == "extended":
                 a, b = np.column_stack([a, extra[tr]]), np.column_stack([b, extra[te]])
             elif name == "extended_v2":
-                a, b = np.column_stack([a, extra_v2[tr]]), np.column_stack(
-                    [b, extra_v2[te]]
-                )
+                a, b = np.column_stack([a, extra_v2[tr]]), np.column_stack([b, extra_v2[te]])
             elif name == "functional_pca":
                 fpca = PCA(n_components=10, random_state=42).fit(curves[tr])
-                a, b = np.column_stack(
-                    [a, fpca.transform(curves[tr])]
-                ), np.column_stack([b, fpca.transform(curves[te])])
+                a, b = (
+                    np.column_stack([a, fpca.transform(curves[tr])]),
+                    np.column_stack([b, fpca.transform(curves[te])]),
+                )
             elif name == "pca15":
                 scale = StandardScaler().fit(a)
                 pca = PCA(n_components=15, random_state=42).fit(scale.transform(a))
-                a, b = pca.transform(scale.transform(a)), pca.transform(
-                    scale.transform(b)
-                )
+                a, b = pca.transform(scale.transform(a)), pca.transform(scale.transform(b))
             elif name.startswith("select"):
                 centered = a - a.mean(axis=0)
                 target_centered = y[tr] - y[tr].mean()
-                denom = np.linalg.norm(centered, axis=0) * np.linalg.norm(
-                    target_centered
-                )
+                denom = np.linalg.norm(centered, axis=0) * np.linalg.norm(target_centered)
                 relevance = np.divide(
                     abs(centered.T @ target_centered),
                     denom,
@@ -120,13 +122,12 @@ def main():
             else:
                 model = make_model(
                     "xgboost",
-                    dict(
-                        n_estimators=120, max_depth=4, learning_rate=0.06, reg_lambda=3
-                    ),
+                    dict(n_estimators=120, max_depth=4, learning_rate=0.06, reg_lambda=3),
                     2,
                 )
                 if name == "residual":
-                    # Linear gain trend anchored to train, residual correction uses remaining measured features.
+                    # Linear gain trend anchored to train, residual correction uses remaining
+                    # measured features.
                     anchor = Ridge(alpha=1).fit(a[:, [LOG_GAIN_COLUMN]], y[tr])
                     model.fit(a, y[tr] - anchor.predict(a[:, [LOG_GAIN_COLUMN]]))
                     pred = anchor.predict(b[:, [LOG_GAIN_COLUMN]]) + model.predict(b)

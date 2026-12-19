@@ -1,11 +1,22 @@
 """Continuous-target resampling on training features with parent indices."""
 
+from __future__ import annotations
+
 import numpy as np
-from sklearn.preprocessing import StandardScaler
 from sklearn.neighbors import NearestNeighbors
+from sklearn.preprocessing import StandardScaler
 
 
-def resample(x, y, cells, domains, method, seed, count=1000):
+def resample(
+    x: np.ndarray,
+    y: np.ndarray,
+    cells: np.ndarray,
+    domains: np.ndarray,
+    method: str,
+    seed: int,
+    count: int = 1000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Resample continuous targets and return both parent indices."""
     rng = np.random.default_rng(seed)
     relevance = 1 + 10 * np.maximum(0, 0.9 - y)
     if method == "oversample":

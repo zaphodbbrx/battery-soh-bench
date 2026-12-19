@@ -1,7 +1,15 @@
-def parameters(trial, name, extended=False):
-    common = dict(
-        learning_rate=trial.suggest_float("learning_rate", 0.02, 0.2, log=True)
-    )
+"""Define the Optuna search space for boosting models."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import optuna
+
+
+def parameters(trial: optuna.Trial, name: str, extended: bool = False) -> dict[str, Any]:
+    """Sample model-specific hyperparameters from a trial."""
+    common = dict(learning_rate=trial.suggest_float("learning_rate", 0.02, 0.2, log=True))
     depth = trial.suggest_int("depth", 3, 7)
     iterations = trial.suggest_int("iterations", 100, 450)
     reg = trial.suggest_float("reg", 0.1, 20, log=True)

@@ -1,12 +1,34 @@
 """One reproducible fit/predict timing and serialized size for each candidate."""
 
-from run import *
-import psutil
+from __future__ import annotations
+
 import io
-from threading import Thread, Event
+from threading import Event, Thread
+
+import psutil
+from run import (
+    HERE,
+    ROOT,
+    TEAM,
+    argparse,
+    dump,
+    feature_matrix,
+    fit_original,
+    groups,
+    joblib,
+    json,
+    make_model,
+    np,
+    pl,
+    predict_original,
+    threadpool_limits,
+    time,
+    weights,
+)
 
 
-def main():
+def main() -> None:
+    """Measure model fitting, prediction time, memory, and size."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", default="quick")
     args = parser.parse_args()
@@ -34,11 +56,11 @@ def main():
         RSS = []
         proc = psutil.Process()
 
-        def measure():
+        def measure(stop: Event, RSS: list[float], proc: psutil.Process) -> None:
             while not stop.wait(0.05):
                 RSS.append(proc.memory_info().rss / 2**20)
 
-        worker = Thread(target=measure)
+        worker = Thread(target=measure, args=(stop, RSS, proc))
         worker.start()
         start = time.perf_counter()
         with threadpool_limits(limits=2):

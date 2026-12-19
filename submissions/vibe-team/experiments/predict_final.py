@@ -1,12 +1,27 @@
 """Generate and validate CSV from a previously fitted experiment model."""
 
-from run import *
+from __future__ import annotations
+
 from components import components
-from bsb.validate_submission import validate_submission
+from run import (
+    BOUNDS,
+    ROOT,
+    Path,
+    argparse,
+    feature_matrix,
+    joblib,
+    np,
+    pl,
+    predict_original,
+    save_submission,
+)
+
 from bsb.config import load_config
+from bsb.validate_submission import validate_submission
 
 
-def main():
+def main() -> None:
+    """Load a saved final model and validate its test predictions."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -24,18 +39,13 @@ def main():
         else:
             predictions[name] = model.predict(x)
     pred = sum(
-        weight * np.clip(predictions[name], *BOUNDS)
-        for name, weight in bundle["weights"].items()
+        weight * np.clip(predictions[name], *BOUNDS) for name, weight in bundle["weights"].items()
     )
     save_submission(
-        pl.DataFrame(
-            {"fragment_id": test["fragment_id"], "soh_pred": np.clip(pred, *BOUNDS)}
-        ),
+        pl.DataFrame({"fragment_id": test["fragment_id"], "soh_pred": np.clip(pred, *BOUNDS)}),
         args.output,
     )
-    report = validate_submission(
-        args.output, config=load_config(ROOT / "configs/benchmark.yaml")
-    )
+    report = validate_submission(args.output, config=load_config(ROOT / "configs/benchmark.yaml"))
     assert report.ok, report.errors
     print("Validated", report.n_rows, "rows", flush=True)
 

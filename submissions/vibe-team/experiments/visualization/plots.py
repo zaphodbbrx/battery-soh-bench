@@ -1,17 +1,21 @@
 """Visual reports shared by experimental runners."""
 
-from pathlib import Path
+from __future__ import annotations
+
 import json
-import numpy as np
-import polars as pl
-import optuna
+from pathlib import Path
+
 import matplotlib
+import numpy as np
+import optuna
+import polars as pl
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
-def make_figures(root: Path, mode: str):
+def make_figures(root: Path, mode: str) -> None:
+    """Generate standard diagnostic figures from saved experimental results."""
     out = root / mode
     ranking = pl.read_csv(out / "leaderboard.csv")
     model = ranking["model"].to_list()
@@ -77,8 +81,8 @@ def make_figures(root: Path, mode: str):
     plt.close(fig)
     for name in ("catboost", "xgboost"):
         study = optuna.load_study(
-            study_name=f'{mode.split("_")[0].upper()}_{name}',
-            storage=f'sqlite:///{(out/"optuna.db").as_posix()}',
+            study_name=f"{mode.split('_')[0].upper()}_{name}",
+            storage=f"sqlite:///{(out / 'optuna.db').as_posix()}",
         )
         try:
             importance = optuna.importance.get_param_importances(study)
