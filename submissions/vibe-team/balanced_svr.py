@@ -15,8 +15,8 @@ from scipy.spatial.distance import cdist
 from sklearn.svm import SVR
 
 # Технические параметры и границу среза задали вручную.
-_PREDICTION_BATCH_SIZE = 512  # До 512 окон за раз. Матрица 512 × 3977 в float64 занимает 15,5 МиБ.
-_WHITENING_REGULARIZATION = 0.5  # Ограничивает усиление слабых направлений величиной √2.
+_PREDICTION_BATCH_SIZE = 512  # До 512 окон за раз. Матрица 512 * 3977 в float64 занимает 15,5 МиБ.
+_WHITENING_REGULARIZATION = 0.5  # Ограничивает усиление слабых направлений величиной sqrt(2).
 _AGED_SOH_THRESHOLD = 0.90  # Отдельно учитываем потерю более 10% ёмкости, как в validation.py.
 
 
@@ -35,7 +35,7 @@ class BalancedSettings:
     c: float = 0.8339845759788631  # Цена ошибки за пределами допуска.
     epsilon: float = 0.010419629899784923  # При обучении допускаем примерно 1,04 п. п.
     protocol_strength: float = 1.4  # Множитель квадрата расстояния по уровню заряда и условиям.
-    cell_power: float = 0.5  # Каждое из n окон ячейки получает исходный вес 1 / √n.
+    cell_power: float = 0.5  # Каждое из n окон ячейки получает исходный вес 1 / sqrt(n).
     domain_power: float = 0.55  # Вес окна делится на суммарный вес домена в степени 0,55.
     age_factor: float = 1.5  # До общей нормировки вес окна с SOH ниже 0,90 выше на 50%.
 
@@ -90,7 +90,7 @@ def _fit_block(x: np.ndarray, columns: list[int]) -> _Block:
     scaled = np.clip((values - center) / spread, -5.0, 5.0) * active
 
     # Ослабляем направления, которые повторяются в коррелирующих признаках.
-    # Ноль отсекает отрицательную погрешность округления. Степень −0,5 даёт
+    # Ноль отсекает отрицательную погрешность округления. Степень -0,5 даёт
     # обратный квадратный корень из собственного значения с добавкой.
     eigenvalues, eigenvectors = np.linalg.eigh(scaled.T @ scaled / len(scaled))
     inverse_scale = (np.maximum(eigenvalues, 0.0) + _WHITENING_REGULARIZATION) ** -0.5

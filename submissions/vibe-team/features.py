@@ -116,8 +116,8 @@ def _hybrid_features(
     mean_current = current.mean(axis=1)
     mean_temperature = temperature.mean(axis=1)
     # Для квадратов и произведений выбрали круглые ориентиры. Напряжение
-    # отсчитываем от 3,5 В, температуру от 25 °C в единицах по 20 °C.
-    # При 15 и 35 °C получаются −0,5 и +0,5. Химию по этим числам не определяем.
+    # отсчитываем от 3,5 В, температуру от 25 град. C в единицах по 20 град. C.
+    # При 15 и 35 град. C получаются -0,5 и +0,5. Химию по этим числам не определяем.
     centered_voltage = (start + end) / 2 - 3.5
     scaled_temperature = (mean_temperature - 25) / 20
     shape_sample_positions = np.linspace(0.1, 0.9, len(_SHAPE_SAMPLE_NAMES))
