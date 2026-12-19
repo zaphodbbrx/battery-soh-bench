@@ -1,0 +1,103 @@
+{
+  "standard": {
+    "catboost": {
+      "params": {
+        "learning_rate": 0.1616242256250546,
+        "depth": 5,
+        "iterations": 235,
+        "l2_leaf_reg": 0.11207358944215472,
+        "loss_function": "RMSE",
+        "rsm": 0.6129348178965778,
+        "bootstrap_type": "Bernoulli",
+        "subsample": 0.6935185913247714
+      },
+      "balance": "none",
+      "power": 0.962615454662764
+    }
+  },
+  "composition": {
+    "v1": 0.08252239836475513,
+    "svr": 0.05790398847742792,
+    "gain": 0.4042825696324474,
+    "residual": 0.11934334723786547,
+    "balanced": 0.11374559487921419,
+    "catboost": 0.2222021014082898,
+    "xgboost": 2.726704551373775e-18,
+    "extra": 1.748305915213797e-16
+  },
+  "full": {
+    "model": "xgboost",
+    "learning": "residual",
+    "prior": "standard",
+    "features": "pca15",
+    "balance": "combined",
+    "power": 0.7096473207296373,
+    "age": 16.837137427136582,
+    "rare": 1.2614440017074373,
+    "lr": 0.06255431828733293,
+    "iterations": 89,
+    "depth": 4,
+    "reg": 7.129564673522166,
+    "alpha": 0.00010688175408762017,
+    "child": 13.457419059946673,
+    "subsample": 0.6789841780408763,
+    "columns": 0.7698007642369282,
+    "loss": "huber",
+    "shrink": 0.7230256766017351,
+    "limit": 0.021099595647048518,
+    "gate": "strong"
+  },
+  "p95": {
+    "model": "catboost",
+    "learning": "direct",
+    "prior": "standard",
+    "features": "pca15",
+    "balance": "cell",
+    "power": 0.6280916530836594,
+    "age": 9.82683873620308,
+    "rare": 0.02822486687405806,
+    "lr": 0.16899601532097083,
+    "iterations": 337,
+    "depth": 2,
+    "reg": 2.31966164510428,
+    "alpha": 0.009938657947676385,
+    "child": 2.1830144763138675,
+    "subsample": 0.8659867861992723,
+    "columns": 0.9379367905595837,
+    "loss": "mae",
+    "shrink": 0.3751262357232778,
+    "limit": 0.10697541568911093,
+    "gate": "none"
+  },
+  "p95_mix": 0.6649693442500536,
+  "p95_aged_ratio": 0.2667146609894571,
+  "transfer": {
+    "model": "catboost",
+    "learning": "direct",
+    "prior": "standard",
+    "features": "both",
+    "balance": "density",
+    "power": 0.541111079449963,
+    "age": 8.705073671326089,
+    "rare": 0.050943851255678824,
+    "lr": 0.1526226524006156,
+    "iterations": 326,
+    "depth": 2,
+    "reg": 1.3783199877943044,
+    "alpha": 0.014650639100380766,
+    "child": 2.3131875541049616,
+    "subsample": 0.8388835312977038,
+    "columns": 0.9076364876723247,
+    "loss": "mae",
+    "shrink": 0.4596595673333627,
+    "limit": 0.07339378694241062,
+    "gate": "none"
+  },
+  "transfer_mix": [
+    0.7,
+    1.0,
+    0.3,
+    1.0
+  ],
+  "source_trial": 1465
+}

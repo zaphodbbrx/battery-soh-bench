@@ -1,5 +1,39 @@
 # Как воспроизвести решение
 
+## Текущее третье решение — агрессивный кандидат переноса
+
+Параметры всех компонентов зафиксированы в
+[config](experiments/configs/selected_transfer.json). Обучение использует только
+публичные `train.parquet` и `val.parquet`. Базы Optuna, сохранённые OOF-прогнозы
+и артефакты прежних экспериментов для воспроизведения не требуются.
+
+Выполните из корня репозитория в отдельном окружении Python 3.11+.
+Контрольный прогон выполнен с Python 3.11 и четырьмя потоками CPU.
+
+```sh
+python -m pip install -r submissions/vibe-team/experiments/requirements.txt
+python -m pip install -c submissions/vibe-team/experiments/requirements.txt -e .
+python -B submissions/vibe-team/experiments/transfer_model.py train
+python -B submissions/vibe-team/experiments/transfer_model.py predict
+bsb --config configs/benchmark.yaml validate --submission submissions/vibe-team/submission.csv
+```
+
+Модель сохраняется в `experiments/reports/selected_transfer/model.joblib`.
+В ней находятся три обученных компонента (FULL, FULL P95 и новый CatBoost),
+параметры смеси и масштабировщики. Путь к модели можно указать с `--model`,
+каталог данных с `--data-dir`, путь CSV с `--output` в команде `predict`.
+Для контрольного прогона без изменения конкурсного CSV передайте:
+
+```sh
+python -B submissions/vibe-team/experiments/transfer_model.py predict --output submissions/vibe-team/experiments/reports/selected_transfer/reproduced.csv
+```
+
+SHA-256 конкурсного CSV текущего решения — `11914402e80fc1ce8cdffa6cf385a984aa832147ee701e76420ab6455b26da86`.
+
+## Воспроизведение исходного решения SVR
+
+Дальнейшие команды и контрольные суммы относятся к предшествующему ансамблю SVR.
+
 Для запуска нужны Python 3.12 и публичные данные из [data/fragments](../../data/fragments/). Контрольный прогон выполнен на Windows с Python 3.12.10. Модель обучается на CPU. Версии библиотек зафиксированы в [uv.lock](../../uv.lock) и [requirements.txt](requirements.txt).
 
 ## Быстрый запуск через uv

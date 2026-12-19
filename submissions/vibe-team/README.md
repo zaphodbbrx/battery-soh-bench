@@ -1,5 +1,33 @@
 # vibe-team — оценка SOH по зарядному окну
 
+## Текущее конкурсное решение — третье решение, оптимизация переноса
+
+Опубликованный сабмит сформирован агрессивным кандидатом на базе FULL P95.
+К предыдущей смеси XGBoost и CatBoost добавлена отдельная модель CatBoost,
+выбранная по исключению целых источников данных (LOSO) с приоритетом NCA/NMC
+и LFP. Вклад нового кандидата увеличивается с расстоянием до обучающих окон.
+
+| Проверка | Метрика, п.п. | FULL P95 | Текущая модель |
+|---|---|---:|---:|
+| Официальная validation | MAE | 1.6650 | **1.5048** |
+| Официальная validation | P95 | 7.1002 | **6.0292** |
+| Официальная validation | Aged Cell MAE | **1.6739** | 1.9590 |
+| Sandia — исключён весь источник, NCA/NMC | MAE | 3.4267 | **2.7273** |
+| Sandia — исключён весь источник, NCA/NMC | P95 | 11.7863 | **10.7543** |
+| Sandia — исключён весь источник, LFP | MAE | 2.2647 | **1.4230** |
+| Sandia — исключён весь источник, LFP | P95 | 4.7689 | **3.7476** |
+
+Выбор сделан в пользу основной конкурсной MAE и P95 с учётом ухудшения
+Aged Cell MAE. Публичный train содержит семь состаренных окон NCA и не
+содержит состаренных NMC/LFP. Приведённые метрики рассчитаны на открытых
+данных. Оценка на секретной выборке ещё не получена.
+
+[Код текущей модели](experiments/transfer_model.py) ·
+[Зафиксированные параметры](experiments/configs/selected_transfer.json) ·
+[Воспроизведение](REPRODUCE.md)
+
+## Базовый ансамбль SVR
+
 Решение оценивает долю сохранившейся ёмкости литий-ионной ячейки по
 одному участку зарядной кривой шириной 0,2 В. На вход подаются границы
 напряжения и 128 отсчётов заряда, тока и температуры. Из них извлекаются
@@ -77,21 +105,23 @@
 | [balanced_svr.py](balanced_svr.py) | Ядро по группам признаков и балансировка обучающих окон |
 | [extended_ensemble.py](extended_ensemble.py) | Обучение дополнительных компонентов и взвешивание прогнозов |
 | [validation.py](validation.py) | Разбиения, метрики и локальный бейзлайн |
-| [train.py](train.py) | Оценка выбранной конфигурации и обучение на `train + val` |
-| [predict.py](predict.py) | Загрузка обученной модели и запись CSV в порядке тестовых окон |
+| [transfer_model.py](experiments/transfer_model.py) | Обучение и прогноз третьего решения на `train + val` |
+| [train.py](train.py) | Контрольное обучение базового ансамбля SVR |
+| [predict.py](predict.py) | Прогноз базового ансамбля SVR и общая запись CSV |
 | [selected_model.json](selected_model.json) | Параметры регрессоров и веса ансамбля |
 | [requirements.txt](requirements.txt) | Версии зависимостей для отдельного окружения |
 | [submission.csv](submission.csv) | 2015 проверенных прогнозов для сдачи |
 
 ## Быстрый запуск
 
-Выполните команды из корня репозитория с Python 3.12 и `uv`.
+Выполните команды из корня репозитория в отдельном окружении Python 3.11+.
 
 ```sh
-uv sync --locked --python 3.12
-uv run --locked --no-sync python -B submissions/vibe-team/train.py
-uv run --locked --no-sync python -B submissions/vibe-team/predict.py
-uv run --locked --no-sync bsb --config configs/benchmark.yaml validate --submission submissions/vibe-team/submission.csv
+python -m pip install -r submissions/vibe-team/experiments/requirements.txt
+python -m pip install -c submissions/vibe-team/experiments/requirements.txt -e .
+python -B submissions/vibe-team/experiments/transfer_model.py train
+python -B submissions/vibe-team/experiments/transfer_model.py predict
+bsb --config configs/benchmark.yaml validate --submission submissions/vibe-team/submission.csv
 ```
 
 Модель для сабмита обучается на 3977 окнах от 110 ячеек из `train + val`.

@@ -204,20 +204,114 @@ def correction(
     )
 
 
-class Research:
+class CandidateTrainer:
+    """Fit and predict fixed candidate configurations without search artifacts."""
+
+    def __init__(
+        self,
+        shape: int,
+        threads: int,
+        selection: dict[str, Any],
+        standard: dict[str, Any],
+        composition: dict[str, float],
+    ) -> None:
+        self.shape = shape
+        self.threads = threads
+        self.sel = selection
+        self.standard = standard
+        self.composition = composition
+
+    def fit_priors(
+        self, x: np.ndarray, y: np.ndarray, cells: np.ndarray, chem: np.ndarray, source: np.ndarray
+    ) -> tuple[dict[str, Any], Any]:
+        """Fit the original ensemble and STANDARD CatBoost on the supplied data."""
+        domains = np.char.add(np.char.add(source, "/"), chem)
+        base = fit_original(x, y, cells, domains, self.shape, self.sel)
+        tree = self.standard["catboost"]
+        w = weights(y, cells, chem, source, tree["balance"], tree["power"])
+        cat = make_model("catboost", tree["params"], self.threads).fit(x, y, sample_weight=w)
+        return base, cat
+
+    def predict_priors(self, bundle: tuple[dict[str, Any], Any], x: np.ndarray) -> np.ndarray:
+        """Return STANDARD and original predictions in that order."""
+        base, cat = bundle
+        p = components(base, x)
+        p["catboost"] = np.clip(cat.predict(x), *BOUNDS)
+        standard = sum(w * p[n] for n, w in self.composition.items() if w > 1e-9)
+        return np.column_stack([np.clip(standard, *BOUNDS), predict_original(base, x)])
+
+    def inner_priors(
+        self, x: np.ndarray, y: np.ndarray, cells: np.ndarray, chem: np.ndarray, source: np.ndarray
+    ) -> np.ndarray:
+        """Build cross-fitted prior predictions using disjoint cell groups."""
+        prediction = np.empty((len(y), 2))
+        for a, b in GroupKFold(3, shuffle=True, random_state=42).split(x, y, cells):
+            assert not set(cells[a]) & set(cells[b])
+            prediction[b] = self.predict_priors(
+                self.fit_priors(x[a], y[a], cells[a], chem[a], source[a]), x[b]
+            )
+        return prediction
+
+    def fit_candidate(self, frame: pl.DataFrame, cfg: dict[str, Any] | None) -> dict[str, Any]:
+        """Refit a candidate and its preprocessing on public labeled data."""
+        x, _ = feature_matrix(frame)
+        y = frame["soh"].to_numpy()
+        cells, source, chem = groups(frame)
+        priors = self.fit_priors(x, y, cells, chem, source)
+        if cfg is None:
+            return {"priors": priors, "config": None, "composition": self.composition}
+        j = 0 if cfg["prior"] == "standard" else 1
+        base = self.inner_priors(x, y, cells, chem, source)[:, j]
+        a, scaler, pca = prepare_features(x, base, cfg["features"])
+        target = y - base if cfg["learning"] == "residual" else y
+        model = make_model(cfg["model"], model_params(cfg), self.threads).fit(
+            a, target, sample_weight=sample_weights(y, cells, chem, source, cfg)
+        )
+        distance_scaler = StandardScaler().fit(x)
+        nn = NearestNeighbors(n_neighbors=5).fit(distance_scaler.transform(x))
+        return dict(
+            priors=priors,
+            config=cfg,
+            composition=self.composition,
+            model=model,
+            scaler=scaler,
+            pca=pca,
+            distance_scaler=distance_scaler,
+            nn=nn,
+        )
+
+    def predict_candidate(self, bundle: dict[str, Any], frame: pl.DataFrame) -> np.ndarray:
+        """Predict SOH using a saved candidate and its preprocessing."""
+        x, _ = feature_matrix(frame)
+        priors = self.predict_priors(bundle["priors"], x)
+        cfg = bundle["config"]
+        if cfg is None:
+            return priors[:, 0]
+        base = priors[:, 0 if cfg["prior"] == "standard" else 1]
+        a, _, _ = prepare_features(x, base, cfg["features"], bundle["scaler"], bundle["pca"])
+        distance = bundle["nn"].kneighbors(bundle["distance_scaler"].transform(x))[0].mean(
+            axis=1
+        ) / np.sqrt(x.shape[1])
+        return correction(bundle["model"], a, base, distance, cfg)
+
+
+class Research(CandidateTrainer):
     """Manage the prior models, fold caches, and candidate evaluation."""
 
     def __init__(self, out: Path, threads: int) -> None:
         self.out = out
-        self.threads = threads
         self.train = pl.read_parquet(ROOT / "data/fragments/train.parquet")
-        self.x, self.shape = feature_matrix(self.train)
+        self.x, shape = feature_matrix(self.train)
         self.y = self.train["soh"].to_numpy()
         self.cells, self.source, self.chem = groups(self.train)
         self.domains = np.char.add(np.char.add(self.source, "/"), self.chem)
-        self.sel = load_json(TEAM / "selected_model.json")
-        self.standard = load_json(HERE / "reports/standard/best_params.json")
-        self.composition = load_json(HERE / "reports/final/best_params.json")["weights"]
+        super().__init__(
+            shape,
+            threads,
+            load_json(TEAM / "selected_model.json"),
+            load_json(HERE / "reports/standard/best_params.json"),
+            load_json(HERE / "reports/final/best_params.json")["weights"],
+        )
         self.folds = list(splits(self.train, grouped=True))
         order = [
             "chem/NCA",
@@ -258,37 +352,6 @@ class Research:
                 assert np.array_equal(part["row"].to_numpy(), te)
                 priors.append(part["prediction"].to_numpy())
             self.prior_predictions[name] = np.column_stack(priors)
-
-    def fit_priors(
-        self, x: np.ndarray, y: np.ndarray, cells: np.ndarray, chem: np.ndarray, source: np.ndarray
-    ) -> tuple[dict[str, Any], Any]:
-        """Fit the original ensemble and STANDARD CatBoost on the supplied data."""
-        domains = np.char.add(np.char.add(source, "/"), chem)
-        base = fit_original(x, y, cells, domains, self.shape, self.sel)
-        tree = self.standard["catboost"]
-        w = weights(y, cells, chem, source, tree["balance"], tree["power"])
-        cat = make_model("catboost", tree["params"], self.threads).fit(x, y, sample_weight=w)
-        return base, cat
-
-    def predict_priors(self, bundle: tuple[dict[str, Any], Any], x: np.ndarray) -> np.ndarray:
-        """Return STANDARD and original predictions in that order."""
-        base, cat = bundle
-        p = components(base, x)
-        p["catboost"] = np.clip(cat.predict(x), *BOUNDS)
-        standard = sum(w * p[n] for n, w in self.composition.items() if w > 1e-9)
-        return np.column_stack([np.clip(standard, *BOUNDS), predict_original(base, x)])
-
-    def inner_priors(
-        self, x: np.ndarray, y: np.ndarray, cells: np.ndarray, chem: np.ndarray, source: np.ndarray
-    ) -> np.ndarray:
-        """Build cross-fitted prior predictions using disjoint cell groups."""
-        prediction = np.empty((len(y), 2))
-        for a, b in GroupKFold(3, shuffle=True, random_state=42).split(x, y, cells):
-            assert not set(cells[a]) & set(cells[b])
-            prediction[b] = self.predict_priors(
-                self.fit_priors(x[a], y[a], cells[a], chem[a], source[a]), x[b]
-            )
-        return prediction
 
     def cache_fold(
         self, name: str, tr: np.ndarray, te: np.ndarray
@@ -350,48 +413,6 @@ class Research:
                 if trial.should_prune():
                     raise optuna.TrialPruned()
         return scores, predictions
-
-    def fit_candidate(self, frame: pl.DataFrame, cfg: dict[str, Any] | None) -> dict[str, Any]:
-        """Refit a candidate and its preprocessing on public labeled data."""
-        x, _ = feature_matrix(frame)
-        y = frame["soh"].to_numpy()
-        cells, source, chem = groups(frame)
-        priors = self.fit_priors(x, y, cells, chem, source)
-        if cfg is None:
-            return {"priors": priors, "config": None, "composition": self.composition}
-        j = 0 if cfg["prior"] == "standard" else 1
-        base = self.inner_priors(x, y, cells, chem, source)[:, j]
-        a, scaler, pca = prepare_features(x, base, cfg["features"])
-        target = y - base if cfg["learning"] == "residual" else y
-        model = make_model(cfg["model"], model_params(cfg), self.threads).fit(
-            a, target, sample_weight=sample_weights(y, cells, chem, source, cfg)
-        )
-        distance_scaler = StandardScaler().fit(x)
-        nn = NearestNeighbors(n_neighbors=5).fit(distance_scaler.transform(x))
-        return dict(
-            priors=priors,
-            config=cfg,
-            composition=self.composition,
-            model=model,
-            scaler=scaler,
-            pca=pca,
-            distance_scaler=distance_scaler,
-            nn=nn,
-        )
-
-    def predict_candidate(self, bundle: dict[str, Any], frame: pl.DataFrame) -> np.ndarray:
-        """Predict SOH using a saved candidate and its preprocessing."""
-        x, _ = feature_matrix(frame)
-        priors = self.predict_priors(bundle["priors"], x)
-        cfg = bundle["config"]
-        if cfg is None:
-            return priors[:, 0]
-        base = priors[:, 0 if cfg["prior"] == "standard" else 1]
-        a, _, _ = prepare_features(x, base, cfg["features"], bundle["scaler"], bundle["pca"])
-        distance = bundle["nn"].kneighbors(bundle["distance_scaler"].transform(x))[0].mean(
-            axis=1
-        ) / np.sqrt(x.shape[1])
-        return correction(bundle["model"], a, base, distance, cfg)
 
 
 def seed_trials(study: optuna.Study, standard: dict[str, Any]) -> None:
