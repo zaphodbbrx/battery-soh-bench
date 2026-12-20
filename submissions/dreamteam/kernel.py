@@ -27,7 +27,7 @@ def prepare(train: pl.DataFrame, other: pl.DataFrame, rel: np.ndarray) -> tuple:
     return a, b, train["soh"].to_numpy(), np.mean(dist**2, axis=1), rel[:, :2], groups(other)
 
 
-def predict(data: tuple, p: dict[str, Any]) -> np.ndarray:
+def components(data: tuple, p: dict[str, Any]) -> tuple:
     """Гибрид без бустинга."""
     a, b, y, d2, rel, cluster = data
     center = np.median(y)
@@ -42,6 +42,12 @@ def predict(data: tuple, p: dict[str, Any]) -> np.ndarray:
             mid[cluster == c] = np.median(est[ok])
     physical = mid + (est - mid) * level / (level + p["smooth"])
     w = np.exp(-p["decay"] * d2)
+    return physical, local, w
+
+
+def predict(data: tuple, p: dict[str, Any]) -> np.ndarray:
+    """Исходный гибрид для подбора параметров ядра."""
+    physical, local, w = components(data, p)
     return np.clip(physical + w * (local - physical), 0.5, 1.05)
 
 
