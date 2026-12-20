@@ -1,22 +1,32 @@
-"""Диагностика распределения test-предсказаний по группам (LFP? / main?)."""
-import numpy as np
+"""Проверка состава групп и распределения прогнозов на неразмеченной партии."""
+
 import polars as pl
+from curves import HERE, load
 
-sub = pl.read_csv("submissions/dreamteam/submission.csv")
-test = pl.read_parquet("data/fragments/test_unlabeled.parquet")
-df = test.select("fragment_id", "v_start", "v_end").join(sub, on="fragment_id")
-
-vc = (df["v_start"] + df["v_end"]) / 2
-df = df.with_columns(pl.Series("v_center", vc.to_numpy()))
-df = df.with_columns(
-    pl.when(pl.col("v_center") < 3.45).then(pl.lit("LFP?"))
-      .otherwise(pl.lit("main?")).alias("chem_guess")
+test = load("test")
+submission = pl.read_csv(HERE / "submission.csv")
+df = test.join(submission, on="fragment_id", validate="1:1").with_columns(
+    pl.col("current").list.mean().alias("amps")
 )
+if df.height != test.height or df.height != submission.height:
+    raise ValueError("Mismatched fragment IDs")
 
-print(df.group_by("chem_guess").agg(
-    pl.len().alias("n"),
-    pl.col("soh_pred").mean().alias("mean"),
-    pl.col("soh_pred").quantile(0.10).alias("p10"),
-    pl.col("soh_pred").quantile(0.50).alias("p50"),
-    pl.col("soh_pred").quantile(0.90).alias("p90"),
-))
+print(
+    df.group_by(
+        pl.when(pl.col("amps") < 1)
+        .then(pl.lit("0.55 A"))
+        .when(pl.col("amps") < 1.55)
+        .then(pl.lit("1.50 A"))
+        .otherwise(pl.lit("1.62 A"))
+        .alias("group")
+    )
+    .agg(
+        pl.len().alias("n"),
+        (pl.col("v_end") < 3.7).sum().alias("old_lfp"),
+        pl.col("soh_pred").mean().alias("mean"),
+        pl.col("soh_pred").quantile(0.10).alias("p10"),
+        pl.col("soh_pred").median().alias("p50"),
+        pl.col("soh_pred").quantile(0.90).alias("p90"),
+    )
+    .sort("group")
+)

@@ -1,6 +1,7 @@
 """Диагностика классификации химии по cell_id и правилу v_end."""
-import numpy as np
+
 import polars as pl
+
 from bsb.config import load_config
 
 cfg = load_config()
@@ -10,9 +11,7 @@ print("val cell_id sample:")
 print(val.select("cell_id").unique().sort("cell_id").head(30))
 
 # Извлечь префикс из cell_id
-val = val.with_columns(
-    pl.col("cell_id").str.extract(r"^([a-zA-Z]+)", 0).alias("prefix")
-)
+val = val.with_columns(pl.col("cell_id").str.extract(r"^([a-zA-Z]+)", 0).alias("prefix"))
 print("\ncell_id prefixes:")
 print(val.group_by("prefix").len().sort("prefix"))
 
@@ -26,17 +25,25 @@ print(val.group_by(["is_lfp_v_end", "is_lfp_v_center"]).len())
 
 # Если префиксы содержат химию — сводка по правилу v_end
 chem_map = {
-    "calce": "LCO", "oxford": "LCO",
+    "calce": "LCO",
+    "oxford": "LCO",
     "sandia": "SANDIA",  # детализируем ниже по подстроке
 }
 val = val.with_columns(
-    pl.when(pl.col("cell_id").str.to_lowercase().str.contains("lfp")).then(pl.lit("LFP"))
-     .when(pl.col("cell_id").str.to_lowercase().str.contains("nmc")).then(pl.lit("NMC"))
-     .when(pl.col("cell_id").str.to_lowercase().str.contains("nca")).then(pl.lit("NCA"))
-     .when(pl.col("cell_id").str.to_lowercase().str.contains("lco")).then(pl.lit("LCO"))
-     .when(pl.col("cell_id").str.to_lowercase().str.contains("oxford")).then(pl.lit("LCO"))
-     .when(pl.col("cell_id").str.to_lowercase().str.contains("calce")).then(pl.lit("LCO"))
-     .otherwise(pl.lit("UNKNOWN")).alias("chemistry")
+    pl.when(pl.col("cell_id").str.to_lowercase().str.contains("lfp"))
+    .then(pl.lit("LFP"))
+    .when(pl.col("cell_id").str.to_lowercase().str.contains("nmc"))
+    .then(pl.lit("NMC"))
+    .when(pl.col("cell_id").str.to_lowercase().str.contains("nca"))
+    .then(pl.lit("NCA"))
+    .when(pl.col("cell_id").str.to_lowercase().str.contains("lco"))
+    .then(pl.lit("LCO"))
+    .when(pl.col("cell_id").str.to_lowercase().str.contains("oxford"))
+    .then(pl.lit("LCO"))
+    .when(pl.col("cell_id").str.to_lowercase().str.contains("calce"))
+    .then(pl.lit("LCO"))
+    .otherwise(pl.lit("UNKNOWN"))
+    .alias("chemistry")
 )
 print("\nchemistry × is_lfp_v_end:")
 print(val.group_by(["chemistry", "is_lfp_v_end"]).len().sort("chemistry"))

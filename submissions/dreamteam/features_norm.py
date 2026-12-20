@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 import polars as pl
 from scipy.signal import savgol_filter
-from scipy.stats import skew, kurtosis
+from scipy.stats import kurtosis, skew
 
 from bsb.config import BenchmarkConfig
 
@@ -19,7 +19,7 @@ __all__ = ["extra_features"]
 
 
 def _normalized_dqdv(
-    q_norm,
+    q_norm: list[float],
     v_start: float,
     v_end: float,
     savgol_window: int,
@@ -90,8 +90,10 @@ def extra_features(fragments: pl.DataFrame, config: BenchmarkConfig) -> pl.DataF
     poly = config.baseline.savgol_polyorder
     rows: list[dict[str, object]] = []
     for row in fragments.iter_rows(named=True):
-        rows.append({
-            "fragment_id": row["fragment_id"],
-            **_features_one(row, win, poly),
-        })
+        rows.append(
+            {
+                "fragment_id": row["fragment_id"],
+                **_features_one(row, win, poly),
+            }
+        )
     return pl.DataFrame(rows)
