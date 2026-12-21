@@ -1,319 +1,369 @@
-"""Подбор ElasticNet на train, отложенная оценка val и финальное обучение."""
-
-from __future__ import annotations
+"""Проверка выбранной конфигурации и обучение модели для сабмита."""
 
 import argparse
-import hashlib
-import importlib.metadata
-import itertools
 import json
-import warnings
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, replace
 from pathlib import Path
+from typing import NamedTuple
 
 import joblib
 import numpy as np
 import polars as pl
-import yaml
-from features import FEATURE_VERSION, make_feature_matrix
-from modeling import fit_pipeline, prediction_report, regression_metrics
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.model_selection import GroupKFold
+from extended_ensemble import fit_extended
+from features import feature_matrix
+from modeling import BOUNDS, Settings, fit_svr, fit_v1
+from scipy.stats import qmc
+from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
+from validation import (
+    baseline_matrix,
+    context_probe,
+    criterion,
+    domain_labels,
+    fit_baseline,
+    fit_probe,
+    metrics,
+    splits,
+)
 
-TEAM_DIR = Path(__file__).resolve().parent
-RESEARCH_DIR = TEAM_DIR / "research"
-ARTIFACT_DIR = TEAM_DIR / "artifacts"
-
-
-def _write_json(path: Path, value: object) -> None:
-    """Записать отчёт без NaN, сохранив русские пояснения в UTF-8."""
-    path.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
-
-
-def _check_labeled_data(train: pl.DataFrame, val: pl.DataFrame) -> None:
-    """Проверить метки, идентификаторы и разделение физических ячеек."""
-    for name, frame in (("train", train), ("val", val)):
-        required = {"fragment_id", "cell_id", "soh"}
-        if not required.issubset(frame.columns) or frame.is_empty():
-            raise ValueError(f"Неполная размеченная выборка {name}")
-        if frame["fragment_id"].null_count() or frame["fragment_id"].n_unique() != frame.height:
-            raise ValueError(f"Неуникальные или пустые fragment_id в {name}")
-        if frame["cell_id"].null_count() or not np.isfinite(frame["soh"].to_numpy()).all():
-            raise ValueError(f"Пустые cell_id или неконечные метки в {name}")
-    if set(train["cell_id"]) & set(val["cell_id"]):
-        raise ValueError("Одна ячейка присутствует одновременно в train и val")
-    if set(train["fragment_id"]) & set(val["fragment_id"]):
-        raise ValueError("Одинаковые fragment_id в train и val")
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+Fold = tuple[str, np.ndarray, np.ndarray]
+Predictions = dict[str, np.ndarray]
 
 
-def _cross_validate(
-    matrix: np.ndarray,
-    target: np.ndarray,
-    groups: np.ndarray,
-    folds: list[tuple[np.ndarray, np.ndarray]],
-    parameters: dict[str, object],
-    settings: dict[str, object],
-) -> tuple[dict[str, object], np.ndarray, list[dict[str, object]]]:
-    """Получить прогноз для каждой строки только от модели без её ячейки."""
-    raw_oof = np.empty_like(target)
-    fold_reports, iterations = [], []
-    bounds = settings["prediction_bounds"]
-    for index, (fit_indices, check_indices) in enumerate(folds):
-        if set(groups[fit_indices]) & set(groups[check_indices]):
-            raise ValueError("Утечка ячейки внутри CV")
-        pipeline = fit_pipeline(
-            matrix[fit_indices], target[fit_indices], groups[fit_indices], parameters, settings
+class PreparedFold(NamedTuple):
+    """Один фолд с общими данными для проверки нескольких настроек SVR.
+
+    Функция prepare сохраняет номера обучающих и отложенных строк,
+    масштабировщик с обучающей части и линейный прогноз на отложенной.
+    Поиск параметров и валидация берут эти значения из одного объекта.
+    """
+
+    train_rows: np.ndarray
+    held_rows: np.ndarray
+    scaler: StandardScaler
+    v1_prediction: np.ndarray
+
+
+Prepared = dict[str, PreparedFold]
+
+
+def candidates() -> Iterator[Settings]:
+    """Начальные настройки SVR и варианты по последовательности Соболя."""
+    # Стартовая точка и 4 × 3 сочетания заданы вручную. Проверяем, помогает ли
+    # ослабление протокола или изменение вклада формы. Одна точка повторяется.
+    yield Settings()
+    for protocol in (0.0, 0.25, 0.5, 1.0):
+        for shape in (0.25, 1.0, 2.0):
+            yield Settings(shape_weight=shape, protocol_weight=protocol)
+    # Восемь координат на вариант, 2**7 = 128 вариантов в первом поиске.
+    # Число 42 фиксирует перемешивание, как seed в configs/benchmark.yaml.
+    for point in qmc.Sobol(d=8, scramble=True, seed=42).random_base2(m=7):
+        c, epsilon, gamma, shape, protocol, voltage, cell, gain = point
+        # Диапазоны заданы до отбора. Для C и gamma перебираем порядки величин
+        # от 10**(-1.5) до 10**1.2 и от 10**(-1.75) до 10**0.35 соответственно.
+        # Допуск от 0,3 до 4,5 п. п. задаём линейно. Округление до пяти знаков
+        # фиксирует точность сетки. Индекс int(u * k) выбирает один из k уровней.
+        yield Settings(
+            c=round(float(10 ** (-1.5 + 2.7 * c)), 5),
+            epsilon=round(float(0.003 + 0.042 * epsilon), 5),
+            gamma_factor=round(float(10 ** (-1.75 + 2.1 * gamma)), 5),
+            shape_weight=(0.45, 0.85, 1.4, 2.1)[int(shape * 4)],
+            protocol_weight=(0.0, 0.25, 0.55, 1.0, 1.4)[int(protocol * 5)],
+            voltage_weight=(0.25, 0.6, 1.0, 1.4)[int(voltage * 4)],
+            cell_power=(0.0, 0.25, 0.5, 0.75)[int(cell * 4)],
+            # Повтор нуля отводит половину диапазона вариантам без тренда.
+            gain_slope=(0.0, 0.0, 0.025, 0.06)[int(gain * 4)],
         )
-        raw = pipeline.predict(matrix[check_indices])
-        if not np.isfinite(raw).all():
-            raise ValueError("Неконечный прогноз CV")
-        raw_oof[check_indices] = raw
-        iterations.append(int(pipeline.named_steps["elasticnet"].n_iter_))
-        fold_reports.append(
-            {"fold": index, **regression_metrics(target[check_indices], np.clip(raw, *bounds))}
-        )
-    report = {
-        **parameters,
-        **regression_metrics(target, np.clip(raw_oof, *bounds)),
-        "n_features": matrix.shape[1],
-        "n_clipped": int(np.count_nonzero(raw_oof != np.clip(raw_oof, *bounds))),
-        "worst_fold_mae_pp": max(item["mae_pp"] for item in fold_reports),
-        "max_iterations": max(iterations),
-        "converged": max(iterations) < int(settings["max_iter"]),
-    }
-    return report, raw_oof, fold_reports
 
 
-def _source_holdouts(
-    train: pl.DataFrame,
-    matrix: np.ndarray,
-    parameters: dict[str, object],
-    settings: dict[str, object],
-) -> list[dict[str, object]]:
-    """Диагностика переноса выбранной модели между источниками внутри train."""
-    sources = train["cell_id"].str.extract(r"^([^_]+)").to_numpy()
-    target, groups = train["soh"].to_numpy(), train["cell_id"].to_numpy()
-    reports = []
-    for source in sorted(set(sources)):
-        check = sources == source
-        pipeline = fit_pipeline(
-            matrix[~check], target[~check], groups[~check], parameters, settings
-        )
-        raw = pipeline.predict(matrix[check])
-        if not np.isfinite(raw).all():
-            raise ValueError("Неконечный прогноз при проверке переноса между источниками")
-        prediction = np.clip(raw, *settings["prediction_bounds"])
-        reports.append(
-            {
-                "source": source,
-                "converged": pipeline.named_steps["elasticnet"].n_iter_ < settings["max_iter"],
-                "n_clipped": int(np.count_nonzero(raw != prediction)),
-                **regression_metrics(target[check], prediction),
-            }
-        )
-    return reports
+def refinements(leaders: list[Settings]) -> Iterator[Settings]:
+    """Варианты настроек рядом с лидерами первого этапа на train."""
+    for rank, leader in enumerate(leaders):
+        # По 2**4 = 16 соседей на лидера. Семь координат меняются, вес
+        # напряжения и степень веса ячейки наследуются. 74 + ранг задаёт
+        # отдельную воспроизводимую последовательность для каждого лидера.
+        points = qmc.Sobol(d=7, scramble=True, seed=74 + rank).random_base2(m=4)
+        for c, epsilon, gamma, shape, protocol, gain, level in points:
+            # Ширину окрестности задали вручную. Меняем C и gamma в пределах
+            # множителя √10 в обе стороны, допуск в пределах 10**0,325 ≈ 2,11.
+            # Масштаб формы меняется от половины до полутора исходных значений.
+            # Для уровня заряда сравниваем отключение, ослабление и полный вклад.
+            yield replace(
+                leader,
+                c=round(float(leader.c * 10 ** (c - 0.5)), 5),
+                epsilon=round(float(leader.epsilon * 10 ** (0.65 * (epsilon - 0.5))), 5),
+                gamma_factor=round(float(leader.gamma_factor * 10 ** (gamma - 0.5)), 5),
+                shape_weight=round(float(leader.shape_weight * (0.5 + shape)), 5),
+                protocol_weight=(0.0, 0.2, 0.5, leader.protocol_weight)[int(protocol * 4)],
+                gain_slope=(0.0, leader.gain_slope, 0.04, 0.09)[int(gain * 4)],
+                charge_level_weight=(0.0, 0.35, 1.0)[int(level * 3)],
+            )
 
 
-def run_training(config_path: Path) -> dict[str, object]:
-    """Воспроизвести поиск, отчёты и модель без использования скрытых меток test."""
-    settings = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    if settings["final_fit"] != "train+val":
-        raise ValueError("Этот протокол ожидает финальное обучение train+val")
-    bounds = settings["prediction_bounds"]
-    # 1.2 — верхний предел SOH в формате сабмита организаторов.
-    if not (0 < bounds[0] < bounds[1] <= 1.2):
-        raise ValueError("Некорректный заранее заданный диапазон прогноза")
-    data_dir = (config_path.parent / settings["data_dir"]).resolve()
-    train_path, val_path = data_dir / "train.parquet", data_dir / "val.parquet"
-    train, val = pl.read_parquet(train_path), pl.read_parquet(val_path)
-    _check_labeled_data(train, val)
-    RESEARCH_DIR.mkdir(exist_ok=True)
-    ARTIFACT_DIR.mkdir(exist_ok=True)
-    target, groups = train["soh"].to_numpy(), train["cell_id"].to_numpy()
-    folds = list(GroupKFold(n_splits=int(settings["cv_splits"])).split(target, groups=groups))
-    fold_ids = np.empty(train.height, dtype=int)
-    for index, (_, indices) in enumerate(folds):
-        fold_ids[indices] = index
-    train.select("fragment_id", "cell_id").with_columns(pl.Series("fold", fold_ids)).write_csv(
-        RESEARCH_DIR / "cv_folds.csv"
-    )
-    matrices = {
-        feature_set: make_feature_matrix(train, feature_set)
-        for feature_set in settings["feature_sets"]
-    }
-    combinations = list(
-        itertools.product(
-            settings["feature_sets"],
-            settings["alphas"],
-            settings["l1_ratios"],
-            settings["weighting"],
+def prepare(
+    frame: pl.DataFrame, x: np.ndarray, shape_start: int, folds: Iterable[Fold]
+) -> tuple[np.ndarray, np.ndarray, Prepared]:
+    """Подготовка фолдов с масштабировщиком и линейными прогнозами."""
+    y = frame["soh"].to_numpy()
+    cells = np.asarray(frame["cell_id"].to_list())
+    prepared = {}
+    for name, train_rows, held_rows in folds:
+        if set(cells[train_rows]) & set(cells[held_rows]):
+            raise ValueError(f"Cell overlap in {name}")
+        scaler = StandardScaler().fit(x[train_rows])
+        v1 = fit_v1(x[train_rows, :shape_start], y[train_rows])
+        v1_prediction = np.clip(v1.predict(x[held_rows, :shape_start]), *BOUNDS)
+        prepared[name] = PreparedFold(train_rows, held_rows, scaler, v1_prediction)
+    return y, cells, prepared
+
+
+def predict_folds(
+    x: np.ndarray,
+    y: np.ndarray,
+    cells: np.ndarray,
+    shape_start: int,
+    prepared: Prepared,
+    settings: Settings,
+) -> Predictions:
+    """Прогнозы на отложенных строках для одной настройки SVR."""
+    predictions = {}
+    for name, fold in prepared.items():
+        train_rows = fold.train_rows
+        model = fit_svr(
+            x[train_rows],
+            y[train_rows],
+            cells[train_rows],
+            shape_start,
+            settings,
+            scaler=fold.scaler,
         )
-    )
-    candidates, best = [], None
-    best_raw, best_folds = None, None
-    print(f"Searching {len(combinations)} candidates on {len(folds)} grouped folds", flush=True)
-    for index, (feature_set, alpha, l1_ratio, weighting) in enumerate(combinations):
-        parameters = {
-            "feature_set": feature_set,
-            "alpha": alpha,
-            "l1_ratio": l1_ratio,
-            "weighting": weighting,
-        }
-        report, raw_oof, fold_reports = _cross_validate(
-            matrices[feature_set][0], target, groups, folds, parameters, settings
-        )
-        candidates.append(report)
-        if report["converged"] and (best is None or report["mae_pp"] < best["mae_pp"]):
-            best, best_raw, best_folds = report, raw_oof, fold_reports
-        if (index + 1) % 12 == 0 or index + 1 == len(combinations):
-            score = best["mae_pp"] if best else float("nan")
-            print(f"Finished {index + 1}/{len(combinations)}; best OOF MAE={score:.4f}", flush=True)
-    if best is None:
-        raise RuntimeError("Ни один кандидат не сошёлся: увеличьте max_iter")
-    pl.DataFrame(candidates).sort("mae_pp").write_csv(RESEARCH_DIR / "cv_results.csv")
-    parameters = {key: best[key] for key in ("feature_set", "alpha", "l1_ratio", "weighting")}
-    _write_json(TEAM_DIR / "selected_model.json", parameters)
-    oof_rows, oof_report = prediction_report(train, best_raw, bounds)
-    oof_rows.write_csv(RESEARCH_DIR / "oof_predictions.csv")
-    feature_set = str(parameters["feature_set"])
-    matrix, feature_names = matrices[feature_set]
-    pipeline = fit_pipeline(matrix, target, groups, parameters, settings)
-    if pipeline.named_steps["elasticnet"].n_iter_ >= int(settings["max_iter"]):
-        raise RuntimeError("Модель на всём train не сошлась: оценку val не выполняем")
-    # Только после окончательного выбора по train начинаем оценку val.
-    val_matrix, val_names = make_feature_matrix(val, feature_set)
-    if feature_names != val_names:
-        raise ValueError("Разный порядок признаков train и val")
-    validation_rows, validation = prediction_report(val, pipeline.predict(val_matrix), bounds)
-    train_mean = float(target.mean())
-    validation_rows.with_columns(pl.lit(train_mean).alias("constant_pred")).write_csv(
-        RESEARCH_DIR / "validation_predictions.csv"
-    )
-    baselines = {
-        "train_mean": regression_metrics(val["soh"].to_numpy(), np.full(val.height, train_mean)),
-        "train_median": regression_metrics(
-            val["soh"].to_numpy(), np.full(val.height, float(np.median(target)))
-        ),
-    }
-    reference_parameters = {
-        "feature_set": "baseline",
-        "alpha": 0.01,
-        "l1_ratio": 0.5,
-        "weighting": "none",
-    }
-    reference = fit_pipeline(
-        matrices["baseline"][0], target, groups, reference_parameters, settings
-    )
-    reference_val, _ = make_feature_matrix(val, "baseline")
-    baselines["reference_elasticnet"] = regression_metrics(
-        val["soh"].to_numpy(), np.clip(reference.predict(reference_val), *bounds)
-    )
-    coefficients = pipeline.named_steps["elasticnet"].coef_
-    used_names = np.asarray(feature_names)[pipeline.named_steps["variance"].get_support()]
-    pl.DataFrame({"feature": used_names.tolist(), "standardized_coefficient": coefficients}).sort(
-        "standardized_coefficient", descending=True
-    ).write_csv(RESEARCH_DIR / "coefficients.csv")
-    report = {
-        "protocol": {
-            "selection_data": "train only",
-            "selection_metric": "pooled OOF MAE in percentage points",
-            "splitter": "GroupKFold(shuffle=False), groups=cell_id",
-            "cv_splits": len(folds),
-            "n_candidates": len(candidates),
-            "n_nonconverged": sum(not item["converged"] for item in candidates),
-            "validation_used_for_selection": False,
-            "final_fit": "train+val",
-            "prediction_bounds": bounds,
-            "seed": int(settings["seed"]),
-        },
-        "selected_parameters": parameters,
-        "n_features": len(feature_names),
-        "n_nonzero_coefficients": int(np.count_nonzero(coefficients)),
-        "train_rows": train.height,
-        "train_cells": train["cell_id"].n_unique(),
-        "val_rows": val.height,
-        "val_cells": val["cell_id"].n_unique(),
-        "train_mean_soh": train_mean,
-        "cv": oof_report,
-        "cv_folds": best_folds,
-        "validation": validation,
-        "baselines_on_val": baselines,
-        "training_source_holdouts": _source_holdouts(train, matrix, parameters, settings),
-        "data_sha256": {
-            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (train_path, val_path)
-        },
-        "versions": {
-            name: importlib.metadata.version(name)
-            for name in ("numpy", "polars", "scipy", "scikit-learn", "joblib", "PyYAML")
-        },
-        "limitations": [
-            "Validation is dominated by CALCE and is not the official NCA/NMC or LFP test.",
-            "Validation scores describe the train-only model, not the refitted final model.",
-            "No test labels, chemistry labels, intervals or economy nomination are used.",
-        ],
-    }
-    final_data = pl.concat([train, val])
-    final_matrix, final_names = make_feature_matrix(final_data, feature_set)
-    final_pipeline = fit_pipeline(
-        final_matrix,
-        final_data["soh"].to_numpy(),
-        final_data["cell_id"].to_numpy(),
-        parameters,
-        settings,
-    )
-    if final_pipeline.named_steps["elasticnet"].n_iter_ >= int(settings["max_iter"]):
-        raise RuntimeError("Финальная модель не сошлась")
-    report["final_model"] = {
-        "rows": final_data.height,
-        "cells": final_data["cell_id"].n_unique(),
-        "iterations": int(final_pipeline.named_steps["elasticnet"].n_iter_),
-    }
-    joblib.dump(
-        {
-            "pipeline": final_pipeline,
-            "feature_set": feature_set,
-            "feature_names": final_names,
-            "prediction_bounds": bounds,
-            "metadata": {
-                "feature_version": FEATURE_VERSION,
-                "parameters": parameters,
-                "training_data_sha256": report["data_sha256"],
-                "final_fit": "train+val",
-                "versions": report["versions"],
-            },
-        },
-        ARTIFACT_DIR / "model.joblib",
-        compress=3,
-    )
-    _write_json(TEAM_DIR / "validation_metrics.json", report)
-    print(
-        json.dumps(
-            {
-                "selected": parameters,
-                "cv_mae_pp": best["mae_pp"],
-                "val": {
-                    key: validation[key]
-                    for key in ("mae_pp", "p95_abs_pp", "bias_pp", "max_abs_pp", "n_clipped")
-                },
-                "final_fit": report["final_model"],
-            },
-            indent=2,
-        )
-    )
+        predictions[name] = np.clip(model.predict(x[fold.held_rows]), *BOUNDS)
+    return predictions
+
+
+def fold_metrics(
+    y: np.ndarray,
+    cells: np.ndarray,
+    prepared: Prepared,
+    predictions: Predictions,
+    v1_weight: float = 0.0,
+) -> dict:
+    """Метрики смеси с заданной долей линейного прогноза на каждом фолде."""
+    report = {}
+    for name, (_, held_rows, _, linear_prediction) in prepared.items():
+        mixture = (1 - v1_weight) * predictions[name] + v1_weight * linear_prediction
+        report[name] = metrics(y[held_rows], mixture, cells[held_rows])
     return report
 
 
+def anchor_predictions(prepared: Prepared) -> Predictions:
+    """Линейные прогнозы в порядке отложенных строк каждого фолда."""
+    return {name: fold.v1_prediction for name, fold in prepared.items()}
+
+
+def mean_predictions(predictions: list[Predictions]) -> Predictions:
+    """Средние прогнозы моделей на одних и тех же фолдах."""
+    return {
+        name: np.mean([model_predictions[name] for model_predictions in predictions], axis=0)
+        for name in predictions[0]
+    }
+
+
+def search(frame: pl.DataFrame, x: np.ndarray, shape_start: int, jobs: int, output: Path) -> dict:
+    """Подбор блока SVR и его смеси с линейным прогнозом на train."""
+    y, cells, prepared = prepare(frame, x, shape_start, splits(frame, grouped=True))
+    v1 = fold_metrics(y, cells, prepared, anchor_predictions(prepared))
+    settings = list(dict.fromkeys(candidates()))
+    initial_count = len(settings)
+    print(
+        f"Searching {initial_count} initial settings on {len(prepared)} train-only folds",
+        flush=True,
+    )
+
+    ranked = []
+    predictions = []
+
+    def score_mixtures(setting_ids: tuple[int, ...], held_predictions: Predictions) -> None:
+        # Четыре контрольные доли от чистой SVR до равной смеси. Пять итоговых
+        # весов подобраны отдельно по отложенным прогнозам, см. METHOD.md.
+        for v1_weight in (0.0, 0.2, 0.4, 0.5):
+            report = fold_metrics(y, cells, prepared, held_predictions, v1_weight)
+            ranked.append((criterion(report, v1), setting_ids, v1_weight, report))
+
+    def screen(parallel: joblib.Parallel, first_setting: int) -> None:
+        # По 16 задач в пакете для удобства распределения работы и вывода прогресса.
+        for start in range(first_setting, len(settings), 16):
+            batch = settings[start : start + 16]
+            predictions.extend(
+                parallel(
+                    joblib.delayed(predict_folds)(x, y, cells, shape_start, prepared, p)
+                    for p in batch
+                )
+            )
+            for index in range(start, start + len(batch)):
+                score_mixtures((index,), predictions[index])
+            print(
+                f"{len(predictions)}/{len(settings)} best {min(r[0] for r in ranked):.4f}",
+                flush=True,
+            )
+
+    with joblib.Parallel(n_jobs=jobs, prefer="threads") as parallel:
+        screen(parallel, 0)
+        # Бюджет уточнения — 64 проверки, по 16 для четырёх разных лидеров.
+        initial_leaders = list(dict.fromkeys(row[1][0] for row in sorted(ranked)))[:4]
+        settings = list(
+            dict.fromkeys([*settings, *refinements([settings[i] for i in initial_leaders])])
+        )
+        screen(parallel, initial_count)
+    ranked.sort(key=lambda row: row[0])
+    # Вручную задали четыре размера ансамбля для сравнения. Для самого
+    # большого нужны восемь разных настроек, независимо от доли линейной части.
+    leaders = list(dict.fromkeys(row[1][0] for row in ranked))[:8]
+    for count in (2, 3, 5, 8):
+        setting_ids = tuple(leaders[:count])
+        score_mixtures(setting_ids, mean_predictions([predictions[i] for i in setting_ids]))
+    ranked.sort(key=lambda row: row[0])
+    chosen = ranked[0]
+    pure = next(item for item in ranked if item[2] == 0)
+
+    def describe(item: tuple[float, tuple[int, ...], float, dict]) -> dict:
+        score, setting_ids, v1_weight, metrics_by_fold = item
+        return {
+            "score": score,
+            "settings": [asdict(settings[i]) for i in setting_ids],
+            "v1_weight": v1_weight,
+            "metrics": metrics_by_fold,
+        }
+
+    record = {
+        "n_settings": len(settings),
+        "v1": v1,
+        "selected": describe(chosen),
+        "best_pure_svr": describe(pure),
+        "ranking": [describe(item) for item in ranked],
+    }
+    output.write_text(json.dumps(record, indent=2, allow_nan=False), encoding="utf-8")
+    print(f"Selected: {chosen[1]} v1_weight={chosen[2]} score={chosen[0]:.4f}", flush=True)
+    return record["selected"]
+
+
+def evaluate(
+    frame: pl.DataFrame, x: np.ndarray, shape_start: int, train_size: int, selection: dict
+) -> dict:
+    """Метрики конфигурации на val и отложенных доменах."""
+    official = ("val", np.arange(train_size), np.arange(train_size, frame.height))
+    y, cells, prepared = prepare(frame, x, shape_start, [official, *splits(frame)])
+    svr_predictions = [
+        predict_folds(x, y, cells, shape_start, prepared, Settings(**p))
+        for p in selection["settings"]
+    ]
+    baseline = baseline_matrix(frame, ROOT)
+    baseline_predictions = {
+        name: fit_baseline(baseline[tr], y[tr]).predict(baseline[te])
+        for name, (tr, te, _, _) in prepared.items()
+    }
+    context = context_probe(frame)
+    context_predictions = {
+        name: fit_probe(context[tr], y[tr]).predict(context[te])
+        for name, (tr, te, _, _) in prepared.items()
+    }
+    svr = mean_predictions(svr_predictions)
+    reports = {
+        "selected": fold_metrics(y, cells, prepared, svr, selection["v1_weight"]),
+        "v1": fold_metrics(y, cells, prepared, anchor_predictions(prepared)),
+        "public_baseline": fold_metrics(y, cells, prepared, baseline_predictions),
+        "context_probe": fold_metrics(y, cells, prepared, context_predictions),
+    }
+    extended = selection.get("extended")
+    if extended:
+        domains = domain_labels(frame)
+        extended_predictions = {}
+        for name, fold in prepared.items():
+            train_rows = fold.train_rows
+            anchor = fit_v1(x[train_rows, :shape_start], y[train_rows])
+            model = fit_extended(
+                x[train_rows],
+                y[train_rows],
+                cells[train_rows],
+                domains[train_rows],
+                shape_start,
+                anchor,
+                extended,
+            )
+            extended_predictions[name] = model.predict(
+                x[fold.held_rows], svr[name], fold.v1_prediction
+            )
+        reports["previous_v2"] = reports["selected"]
+        reports["selected"] = fold_metrics(y, cells, prepared, extended_predictions)
+    return reports
+
+
+def fit_submission(
+    frame: pl.DataFrame, matrix: np.ndarray, shape_start: int, selection: dict
+) -> dict:
+    """Обучение итогового ансамбля на всех размеченных окнах train и val."""
+    target = frame["soh"].to_numpy()
+    cells = np.asarray(frame["cell_id"].to_list())
+    v1_weight = selection["v1_weight"]
+    extended = selection.get("extended")
+    models = [
+        fit_svr(matrix, target, cells, shape_start, Settings(**settings))
+        for settings in selection["settings"]
+    ]
+    anchor = fit_v1(matrix[:, :shape_start], target) if v1_weight or extended else None
+    artifact = {
+        "shape_start": shape_start,
+        "models": models,
+        "v1": anchor,
+        "v1_weight": v1_weight,
+    }
+    if extended:
+        artifact["extended"] = fit_extended(
+            matrix, target, cells, domain_labels(frame), shape_start, anchor, extended
+        )
+    return artifact
+
+
 def main() -> None:
-    """Обработать CLI и ограничить численные библиотеки одним CPU-потоком."""
+    """Точка запуска обучения, валидации и сохранения модели."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=TEAM_DIR / "config.yaml")
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "data" / "fragments")
+    parser.add_argument("--output-dir", type=Path, default=HERE / "reports")
+    parser.add_argument("--selection", type=Path, default=HERE / "selected_model.json")
+    parser.add_argument("--search", action="store_true", help="повторить подбор блока SVR на train")
+    parser.add_argument("--jobs", type=int, default=4)  # Четыре параллельные задачи поиска.
     args = parser.parse_args()
-    warnings.filterwarnings("ignore", category=ConvergenceWarning)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    train = pl.read_parquet(args.data_dir / "train.parquet")
+    # Один поток численных библиотек на задачу исключает вложенный параллелизм.
     with threadpool_limits(limits=1):
-        run_training(args.config.resolve())
+        selection = (
+            json.loads(args.selection.read_text(encoding="utf-8"))
+            if args.selection.exists()
+            else {}
+        )
+        if args.search:
+            x_train, shape_start = feature_matrix(train)
+            result = search(train, x_train, shape_start, args.jobs, args.output_dir / "search.json")
+            selection.update({k: result[k] for k in ("settings", "v1_weight")})
+            args.selection.write_text(json.dumps(selection, indent=2) + "\n", encoding="utf-8")
+        elif not selection:
+            parser.error(f"selection not found: {args.selection}")
+        val = pl.read_parquet(args.data_dir / "val.parquet")
+        frame = pl.concat([train, val])
+        x, shape_start = feature_matrix(frame)
+        diagnostics = evaluate(frame, x, shape_start, train.height, selection)
+        (args.output_dir / "validation.json").write_text(
+            json.dumps(diagnostics, indent=2, allow_nan=False), encoding="utf-8"
+        )
+        artifact = fit_submission(frame, x, shape_start, selection)
+        temporary = args.output_dir / "model.tmp"
+        joblib.dump(artifact, temporary, compress=3)  # Умеренное сжатие файла модели без потерь.
+        temporary.replace(args.output_dir / "model.joblib")
+    print(f"Fitted selected ensemble on {frame.height} windows", flush=True)
 
 
 if __name__ == "__main__":
