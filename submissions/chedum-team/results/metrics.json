@@ -1,0 +1,29 @@
+{
+  "version": "qt20",
+  "alpha": 0.0015,
+  "l1_ratio": 0.75,
+  "correction_weight": 0.35,
+  "bounds": [
+    0.45,
+    1.0
+  ],
+  "ceiling": 1.1,
+  "seed": 42,
+  "trees_per_forest": 400,
+  "leaf": 10,
+  "max_features": 0.6,
+  "n_train": 2276,
+  "n_val": 1701,
+  "val_mae_pp": 2.649229319844731,
+  "val_p95_pp": 9.14308219516985,
+  "responsive": {
+    "alpha": 0.0002,
+    "correction_weight": 0.58
+  },
+  "final_fit_rows": 3977,
+  "test_predictions_only": {
+    "n": 2015,
+    "at_upper": 46,
+    "at_lower": 0
+  }
+}
