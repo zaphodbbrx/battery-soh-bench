@@ -1,4 +1,4 @@
-"""Оценка SOH по одному окну. Лес предсказывает ошибку ElasticNet в единицах SOH."""
+"""QT20 с калибровкой Responsive для оценки SOH по одному окну заряда."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+from calibration import BOUNDS, WIDTH, Calibration
 from scipy.signal import savgol_filter
 from scipy.special import expit, logit
 from sklearn.ensemble import ExtraTreesRegressor
@@ -19,11 +20,10 @@ from sklearn.preprocessing import StandardScaler
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE.parents[1] / "data" / "fragments"
-BOUNDS = (0.45, 1.0)
 CEILING = 1.10
 ALPHA, L1_RATIO = 0.0002, 0.75
-# Минимум средней по пяти seed ошибки при исключении химий внутри train.
-DEFAULT_WEIGHT = 0.58
+DEFAULT_WEIGHT = 0.58  # Ветвь Responsive с регрессией на 17 признаках.
+QT_ALPHA, QT_WEIGHT = 0.0015, 0.35
 INPUTS = ["v_start", "v_end", "q_norm", "current", "temperature"]
 SHORT = ["v_mid", "q_mean", "dq", "log_dq", "current", "peak", "spread", "slope"]
 FULL = [
@@ -67,6 +67,10 @@ def features(frame: pl.DataFrame) -> pl.DataFrame:
     dq = q[:, -1] - q[:, 0]
     if np.any(hi <= lo) or np.any(dq <= 0):
         raise ValueError("Ожидаются положительные изменения напряжения и заряда")
+    if not np.allclose(hi - lo, WIDTH, rtol=0, atol=1e-6):
+        raise ValueError("Ширина окна должна составлять 0,2 В")
+    prefix = q[:, 12] - q[:, 0]
+    ratio = (q[:, 24] - q[:, 12]) / np.maximum(prefix, 1e-8)
     mid = (lo + hi) / 2
     v = mid - 3.7
     d = np.gradient(savgol_filter(q, 11, 3, axis=1), axis=1)
@@ -83,6 +87,8 @@ def features(frame: pl.DataFrame) -> pl.DataFrame:
     slope = (shape * x).sum(axis=1) / (x @ x)
     return pl.DataFrame(
         {
+            "prefix": prefix,
+            "growth": np.log(np.clip(ratio, 0.6, 1.8)),
             "v_mid": mid,
             "q_mean": q.mean(axis=1),
             "dq": dq,
@@ -118,13 +124,31 @@ def cell_weights(cells: np.ndarray) -> np.ndarray:
     return w / w.mean()
 
 
-def design(f: pl.DataFrame, kind: str) -> np.ndarray:
+def design(f: pl.DataFrame, kind: str, current_limit: float = np.inf) -> np.ndarray:
     """Выбрать признаки линейной части для основного или контрольного варианта."""
     if kind == "en17":
         return f.select(FULL).to_numpy()
     if kind == "en8":
         return f.select([*SHORT[:6], "std_tree", "slope_tree"]).to_numpy()
-    raise ValueError("Нужен вариант en8 или en17")
+    if kind not in ("q19", "qt20"):
+        raise ValueError(f"Неизвестная модель {kind}")
+
+    # Убираем отдельный Δq, сохраняя log(Δq) и взаимодействия Δq с формой.
+    inputs = [key for key in FULL if key != "dq"]
+    a = f.select(inputs).to_numpy().copy()
+    current = a[:, inputs.index("current")]
+    if current_limit > 0:
+        high = current > current_limit
+        current[high] = current_limit * (1.0 + np.log(current[high] / current_limit))
+    q = f["q_mean"].to_numpy()
+    extra = [
+        (f["v_mid"].to_numpy() - 3.7) ** 2,
+        q * f["spread"].to_numpy(),
+        q * f["slope"].to_numpy(),
+    ]
+    if kind == "qt20":
+        extra.append(current * ((f["temperature"].to_numpy() - 25.0) / 10.0))
+    return np.column_stack([a, *extra])
 
 
 def combine(base: np.ndarray, correction: np.ndarray, k: float) -> np.ndarray:
@@ -149,10 +173,11 @@ class Model:
     scaler: StandardScaler | None
     linear: ElasticNet
     forest: ExtraTreesRegressor
+    current_limit: float
 
     def parts(self, f: pl.DataFrame) -> tuple[np.ndarray, np.ndarray]:
         """Вернуть исходную оценку SOH и поправку без умножения на вес."""
-        x = design(f, self.kind)
+        x = design(f, self.kind, self.current_limit)
         if self.scaler is not None:
             x = self.scaler.transform(x)
         return (
@@ -176,15 +201,15 @@ def fit(
     """Обучить ElasticNet на логите, затем ExtraTrees на остатках в шкале SOH."""
     if not np.isfinite(y).all() or np.any((y <= 0) | (y >= CEILING)):
         raise ValueError("Некорректный SOH для logit")
-    x = design(f, kind)
+    current_limit = float(f["current"].max()) if kind in ("q19", "qt20") else np.inf
+    x = design(f, kind, current_limit)
     w = cell_weights(cells)
-    # en8 повторяет старую схему с весами и без стандартизации.
-    # en17 сохраняет стандартизацию и равные веса из отдельной версии ElasticNet.
-    scaler = StandardScaler().fit(x) if kind == "en17" else None
+    # Только историческая en8 использует веса ячеек в самой регрессии.
+    scaler = StandardScaler().fit(x) if kind != "en8" else None
     if scaler is not None:
         x = scaler.transform(x)
     reg = ElasticNet(
-        alpha=ALPHA,
+        alpha=QT_ALPHA if kind in ("q19", "qt20") else ALPHA,
         l1_ratio=L1_RATIO,
         tol=1e-6,
         max_iter=30000,
@@ -197,7 +222,53 @@ def fit(
     base = CEILING * expit(reg.predict(x))
     forest = make_forest(seed, trees)
     forest.fit(f.select(FOREST).to_numpy(), y - base, sample_weight=w)
-    return Model(kind, scaler, reg, forest)
+    return Model(kind, scaler, reg, forest, current_limit)
+
+
+@dataclass
+class QT20:
+    """Две регрессии с отдельными лесами и общей калибровкой формы кривой."""
+
+    responsive: Model
+    extended: Model
+    calibration: Calibration
+
+    @classmethod
+    def train(
+        cls,
+        f: pl.DataFrame,
+        y: np.ndarray,
+        cells: np.ndarray,
+        kind: str = "qt20",
+        seed: int = 42,
+        trees: int = 400,
+    ) -> QT20:
+        """Обучить обе ветви с нуля на одном и том же разбиении."""
+        if kind not in ("q19", "qt20"):
+            raise ValueError("Нужна расширенная регрессия Q19 или QT20")
+        return cls(
+            fit(f, y, cells, "en17", seed, trees),
+            fit(f, y, cells, kind, seed, trees),
+            Calibration.fit(f, y, cells),
+        )
+
+    def components(self, f: pl.DataFrame, k: float = QT_WEIGHT) -> dict[str, np.ndarray]:
+        """Смешать прогнозы по активности поправок исходной Responsive."""
+        base, delta = self.responsive.parts(f)
+        ref, activity = self.calibration.adjust(f, base, base + DEFAULT_WEIGHT * delta)
+        base, delta = self.extended.parts(f)
+        candidate, _ = self.calibration.adjust(f, base, base + k * delta)
+        weight = self.calibration.blend_weight(activity)
+        return {
+            "responsive": ref,
+            "extended": candidate,
+            "weight": weight,
+            "soh_pred": ref + weight * (candidate - ref),
+        }
+
+    def predict(self, frame: pl.DataFrame, k: float = QT_WEIGHT) -> np.ndarray:
+        """Рассчитать прогнозы независимо по пяти входным полям."""
+        return self.components(features(frame), k)["soh_pred"]
 
 
 def labeled(data: Path = DATA) -> tuple[pl.DataFrame, int, np.ndarray, np.ndarray]:
@@ -216,53 +287,61 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=DATA)
     parser.add_argument("--out", type=Path, default=HERE)
-    parser.add_argument("--model", choices=["en8", "en17"], default="en17")
-    parser.add_argument("--weight", type=float, default=DEFAULT_WEIGHT)
+    parser.add_argument("--model", choices=["qt20", "q19", "en17", "en8"], default="qt20")
+    parser.add_argument("--weight", type=float, help="Вес леса в выбранной регрессии")
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args()
-    if not 0 <= args.weight <= 1.5:
+    extended = args.model in ("qt20", "q19")
+    k = args.weight if args.weight is not None else (QT_WEIGHT if extended else DEFAULT_WEIGHT)
+    if not 0 <= k <= 1.5:
         parser.error("Нужен коэффициент от 0 до 1.5")
     pool, n, y, cells = labeled(args.data)
     f = features(pool)
-    check = fit(f[:n], y[:n], cells[:n], args.model)
-    base, delta = check.parts(f[n:])
-    val = combine(base, delta, args.weight)
+
+    def train(rows: int) -> QT20 | Model:
+        if extended:
+            return QT20.train(f[:rows], y[:rows], cells[:rows], args.model)
+        return fit(f[:rows], y[:rows], cells[:rows], args.model)
+
+    check = train(n)
+    if isinstance(check, QT20):
+        predictions = check.components(f[n:], k)
+    else:
+        base, delta = check.parts(f[n:])
+        predictions = {"base": base, "delta": delta, "soh_pred": combine(base, delta, k)}
+    val = predictions["soh_pred"]
     results = args.out / "results"
     results.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame(
-        {
-            "fragment_id": pool["fragment_id"][n:],
-            "soh": y[n:],
-            "base": base,
-            "delta": delta,
-            "soh_pred": val,
-        }
-    ).write_csv(results / "val_predictions.csv")
+    pl.DataFrame({"fragment_id": pool["fragment_id"][n:], "soh": y[n:], **predictions}).write_csv(
+        results / "val_predictions.csv"
+    )
     summary = {
         "version": args.model,
-        "alpha": ALPHA,
+        "alpha": QT_ALPHA if extended else ALPHA,
         "l1_ratio": L1_RATIO,
-        "correction_weight": args.weight,
+        "correction_weight": k,
         "bounds": BOUNDS,
         "ceiling": CEILING,
         "seed": 42,
-        "trees": check.forest.n_estimators,
+        "trees_per_forest": 400,
         "leaf": 10,
         "max_features": 0.6,
         "n_train": n,
         "n_val": len(val),
         "val_mae_pp": float(np.mean(abs(y[n:] - val)) * 100),
-        "val_no_trees_pp": float(np.mean(abs(y[n:] - combine(base, delta, 0))) * 100),
+        "val_p95_pp": float(np.percentile(abs(y[n:] - val) * 100, 95)),
     }
+    if extended:
+        summary["responsive"] = {"alpha": ALPHA, "correction_weight": DEFAULT_WEIGHT}
     if not args.validate_only:
-        model = fit(f, y, cells, args.model)
+        model = train(len(pool))
         test = pl.read_parquet(
             args.data / "test_unlabeled.parquet", columns=["fragment_id", *INPUTS]
         )
         ids = test["fragment_id"]
         if ids.null_count() or ids.n_unique() != len(test) or set(ids) & set(pool["fragment_id"]):
             raise ValueError("Некорректные идентификаторы теста")
-        forecast = np.round(model.predict(test, args.weight), 5)
+        forecast = np.round(model.predict(test, k), 5)
         if not np.isfinite(forecast).all() or np.any(
             (forecast < BOUNDS[0]) | (forecast > BOUNDS[1])
         ):

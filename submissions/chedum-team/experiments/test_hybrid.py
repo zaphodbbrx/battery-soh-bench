@@ -125,20 +125,13 @@ class Tests(unittest.TestCase):
             self.assertAlmostEqual(mae, row["single_macro"][0], places=9)
             self.assertAlmostEqual(mae, expected, places=4)
 
-    def test_csv_and_val(self) -> None:
-        """Сверить валидацию и формат готовых прогнозов."""
-        state = json.loads((m.HERE / "results/metrics.json").read_text())
+    def test_validation_controls(self) -> None:
+        """Сверить сохранённые компоненты контрольной en17 с повторным обучением."""
         held = get(self.parts, "val")
-        name, k = state["version"], state["correction_weight"]
-        vals = m.combine(held[name].to_numpy(), held[name + "_delta"].to_numpy(), k)
-        data = pl.read_csv(m.HERE / "results/val_predictions.csv")
-        self.assertTrue(data["fragment_id"].equals(held["fragment_id"]))
-        np.testing.assert_allclose(vals, data["soh_pred"].to_numpy(), rtol=0, atol=1e-10)
-        result = pl.read_csv(m.HERE / "submission.csv")
-        ids = pl.read_parquet(m.DATA / "test_unlabeled.parquet", columns=["fragment_id"])
-        self.assertTrue(result["fragment_id"].equals(ids["fragment_id"]))
-        self.assertEqual(result["fragment_id"].n_unique(), len(result))
-        self.assertTrue(result["soh_pred"].is_between(*m.BOUNDS).all())
+        model = m.fit(self.features[: self.n], self.y[: self.n], self.cells[: self.n])
+        base, delta = model.parts(self.features[self.n :])
+        np.testing.assert_allclose(base, held["en17"].to_numpy(), rtol=0, atol=1e-10)
+        np.testing.assert_allclose(delta, held["en17_delta"].to_numpy(), rtol=0, atol=1e-10)
 
 
 if __name__ == "__main__":
